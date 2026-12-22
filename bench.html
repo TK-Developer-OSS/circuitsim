@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<!-- Author: TK-Developer-OSS <tk.oss.developer@gmail.com> -->
+<!-- 新エンジン（sim/engine.js）の計測ハーネス。想定規模の回路で、アニメーション 1 コマの間にバッチを 1 回まわせるかを測る。
+     使い方: このファイルを Chrome で開く（file:// のまま）。?m=2500 で規模（フリップフロップの組数）を指定。
+     自動実行: node tools/run_bench.mjs -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>CircuitSim 計測ハーネス</title>
+<style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 16px; background: #f8fafc; color: #0f172a; }
+    pre { background: #fff; border: 1px solid #cbd5e1; padding: 12px; white-space: pre-wrap; }
+    button { font: inherit; padding: 4px 12px; margin-right: 8px; }
+</style>
+<script src="ff_2n7000.kicad_pcb.js"></script>
+<script src="sim/kicad_pcb.js"></script>
+<script src="sim/z80.js"></script>
+<script src="sim/i8088.js"></script>
+<script src="sim/dev.js"></script>
+<script src="sim/packet_sim.js"></script>
+<script src="sim/engine.js"></script>
+<script src="sim/tensor.js"></script>
+<script src="sim/proc.js"></script>
+</head>
+<body>
+<h1>CircuitSim 計測ハーネス</h1>
+<p>
+    <button id="run-check">正しさの確認</button>
+    <button id="run-scale">規模ごとの速さ</button>
+    <button id="run-frames">1 コマ（16 ms）に 1 バッチ（5 秒）</button>
+</p>
+<pre id="log"></pre>
+<script>
+'use strict';
+const logEl = document.getElementById('log');
+const log = (s) => { logEl.textContent += s + '\n'; console.log(s); };
+const pcb = KicadPcb.readPcb(window.KICAD_PCB);
+const FRAME_MS = 1000 / 60;
+let gpuPromise = null;
+const gpu = () => gpuPromise ??= SimEngine.initDevice();
+const lineCircuit = (switchOn) => PacketSim.buildLineCircuit(pcb, { ...PacketSim.DEFAULTS, switchOn });
+const waveCircuit = () => PacketSim.buildLineCircuit(pcb, { ...PacketSim.DEFAULTS, switchOn: 0.001, chains: true });
+const padNodeOf = (c, ref, num) => { const fp = pcb.footprints.find(f => f.ref === ref); return c.padNode(fp, fp.pads.find(p => p.num === num)); };
+
+// 電源から出入りした電荷（素子ごとのパケットの合計から。浮きノードへ入る向きが +）
+function suppliedBy(f, out) {
+    let s = 0;
+    const fl = (n) => f.nodeC[n] > 0;
+    for (let e = 0; e < f.EL; e++) {
+        if (!fl(f.lineFrom[e]) && fl(f.lineTo[e])) s += out.lineAcc[e];
+        if (fl(f.lineFrom[e]) && !fl(f.lineTo[e])) s -= out.lineAcc[e];
+    }
+    for (let p = 0; p < f.EP; p++) {
+        if (!fl(f.partA[p]) && fl(f.partB[p])) s += out.partAcc[p];
+        if (fl(f.partA[p]) && !fl(f.partB[p])) s -= out.partAcc[p];
+    }
+    return s;
+}
+const storedIn = (f, out) => { let s = 0; for (let n = 0; n < f.N; n++) if (f.nodeC[n] > 0) s += out.q[n]; return s; };
+const maxOf = (a) => { let m = 0; for (const x of a) if (x > m) m = x; return m; };
+
+// 回路 c を events（{ sw, from, to } ns。バッチの境目に合わせる）つきで ticks 刻み回し、プローブの全刻みを返す
+async function runProbed(c, dt, ticks, events, probes, batch, solver) {
+    const { device } = await gpu();
+    const f = SimEngine.flatten(c);
+    const s = await (solver === 'local' ? SimEngine.createLocal : SimEngine.create)(device, f, { dt, batchCap: batch, probes });
+    const trace = probes.map(() => new Float32Array(ticks));
+    let supplied = 0, iters = 0, out;
+    for (let t = 0; t < ticks; t += batch) {
+        const ns = t * dt;
+        s.setAllInputs((i) => events.some(ev => c.switches[i] === ev.sw && ns >= ev.from && ns < ev.to));
+        out = await s.runBatch(Math.min(batch, ticks - t));
+        probes.forEach((_, i) => trace[i].set(out.probe[i], t));
+        supplied += suppliedBy(f, out);
+        iters = Math.max(iters, maxOf(out.iters));
+    }
+    const res = { f, trace, iters, supplied, stored: storedIn(f, out), last: out, voltage: (n) => s.voltage(out, n) };
+    s.destroy();
+    return res;
+}
+
+// 正しさの確認。新しい CPU 版は作らないので、(1) 物理的な性質と回路の動作、(2) 旧エンジンの runCpu（撤去予定）との差で確かめる
+async function runCheck() {
+    const results = [];
+    const check = (name, ok, detail) => { results.push({ name, ok, detail }); log(`${ok ? 'ok  ' : 'FAIL'} ${name}  (${detail})`); };
+    const dtL = PacketSim.DEFAULTS.line.tickNs;
+
+    // 伝搬モード、スイッチ 100 Ω: 旧 runCpu と全刻みで比べる
+    {
+        const c = lineCircuit(0.1), ticks = 12000, ev = [{ sw: 'SW1', from: 40, to: 80 }];
+        const probes = [c.probe.Q, c.probe.QN, padNodeOf(c, 'Q1', '2')];
+        const g = await runProbed(c, dtL, ticks, ev, probes, 1000);
+        const ref = PacketSim.runCpu(c, ticks, dtL, PacketSim.controlBits(c, ev, ticks, dtL));
+        const N = c.nodes.length;
+        let dv = 0, dAll = 0;
+        probes.forEach((n, i) => { for (let t = 0; t < ticks; t++) dv = Math.max(dv, Math.abs(g.trace[i][t] - ref.v[t * N + n])); });
+        for (let n = 0; n < N; n++) dAll = Math.max(dAll, Math.abs(g.voltage(n) - ref.v[(ticks - 1) * N + n]));
+        check('伝搬・100 Ω: 旧 CPU 版との差が 1e-3 V 以内（Q / QN / G1 の全刻み、最後は全ノード）', dv < 1e-3 && dAll < 1e-3,
+            `プローブ最大差 ${dv.toExponential(2)} V、最後の全ノード ${dAll.toExponential(2)} V、反復 最大 ${g.iters}（旧 ${ref.maxSweepsUsed}）`);
+    }
+    // 伝搬モード、スイッチ 1 Ω: 動作・反復回数・電荷保存
+    {
+        const c = lineCircuit(0.001), ticks = 30000, ev = [{ sw: 'SW1', from: 100, to: 200 }];
+        const g1 = padNodeOf(c, 'Q1', '2');
+        const g = await runProbed(c, dtL, ticks, ev, [c.probe.Q, c.probe.QN, g1], 1000);
+        const at = (i, ns) => g.trace[i][Math.round(ns / dtL) - 1];
+        let vmax = 0;
+        for (const tr of g.trace) for (const x of tr) vmax = Math.max(vmax, Math.abs(x));
+        check('伝搬・1 Ω: SET（100〜200 ns）の間に G1 が 0.5 V 未満', at(2, 190) < 0.5, `G1@190ns=${at(2, 190).toFixed(3)} V`);
+        check('伝搬・1 Ω: SET の後は Q が QN より高い', at(0, 300) > at(1, 300), `Q=${at(0, 300).toFixed(3)} QN=${at(1, 300).toFixed(3)}`);
+        check('伝搬・1 Ω: 発散しない（|V| < 10 V）', Number.isFinite(vmax) && vmax < 10, `最大 ${vmax.toFixed(3)} V`);
+        check('伝搬・1 Ω: ニュートン法の反復が 10 回以下', g.iters <= 10, `最大 ${g.iters} 回`);
+        check('伝搬・1 Ω: 電荷保存', Math.abs(g.stored - g.supplied) < 2e-3 * Math.abs(g.stored),
+            `stored=${g.stored.toFixed(3)} pC supplied=${g.supplied.toFixed(3)} pC`);
+    }
+    // 集中定数モード（10 ns）、スイッチ 1 Ω: SR フリップフロップの動作
+    {
+        const c = PacketSim.buildCircuit(pcb, { ...PacketSim.DEFAULTS, switchOn: 0.001 }), dt = 10, ticks = 1200;
+        const ev = [{ sw: 'SW1', from: 3000, to: 3500 }, { sw: 'SW2', from: 7000, to: 7500 }];
+        const g = await runProbed(c, dt, ticks, ev, [c.probe.Q, c.probe.QN], 50);
+        const Q = (ns) => g.trace[0][Math.round(ns / dt) - 1], QN = (ns) => g.trace[1][Math.round(ns / dt) - 1];
+        const fmt = (ns) => `Q=${Q(ns).toFixed(3)} QN=${QN(ns).toFixed(3)}`;
+        check('集中・1 Ω: 電源投入後は Q = Low', Q(2900) < 0.05 && QN(2900) > 4.95, fmt(2900));
+        check('集中・1 Ω: SET の後は Q = High を保持', Q(6900) > 4.95 && QN(6900) < 0.05, fmt(6900));
+        check('集中・1 Ω: RESET の後は Q = Low を保持', Q(12000) < 0.05 && QN(12000) > 4.95, fmt(12000));
+        check('集中・1 Ω: ニュートン法の反復回数', g.iters < 30, `最大 ${g.iters} 回（上限 30）`);
+    }
+    return results;
+}
+
+// 素子ごとに解く版（local）を、クラスタのニュートン法（newton）と比べる
+async function runCompare() {
+    const rows = [];
+    const dtL = PacketSim.DEFAULTS.line.tickNs;
+    const cases = [
+        ['伝搬 10 ps', lineCircuit(0.001), dtL, 30000, [{ sw: 'SW1', from: 100, to: 200 }], 1000, [190, 300]],
+        ['集中 1 ns', PacketSim.buildCircuit(pcb, { ...PacketSim.DEFAULTS, switchOn: 0.001 }), 1, 12000, [{ sw: 'SW1', from: 3000, to: 3500 }, { sw: 'SW2', from: 7000, to: 7500 }], 500, [2900, 6900, 12000]],
+        ['集中 10 ns', PacketSim.buildCircuit(pcb, { ...PacketSim.DEFAULTS, switchOn: 0.001 }), 10, 1200, [{ sw: 'SW1', from: 3000, to: 3500 }, { sw: 'SW2', from: 7000, to: 7500 }], 50, [2900, 6900, 12000]],
+    ];
+    for (const [name, c, dt, ticks, ev, batch, times] of cases) {
+        const probes = [c.probe.Q, c.probe.QN];
+        const a = await runProbed(c, dt, ticks, ev, probes, batch);
+        const b = await runProbed(c, dt, ticks, ev, probes, batch, 'local');
+        let dv = 0, vmax = 0;
+        for (let i = 0; i < 2; i++) for (let t = 0; t < ticks; t++) { dv = Math.max(dv, Math.abs(a.trace[i][t] - b.trace[i][t])); vmax = Math.max(vmax, Math.abs(b.trace[i][t])); }
+        const at = (r, ns) => times.map(x => `${x}ns Q=${r.trace[0][Math.round(x / dt) - 1].toFixed(3)} QN=${r.trace[1][Math.round(x / dt) - 1].toFixed(3)}`).join(' / ');
+        const row = { name, maxDiffV: +dv.toFixed(4), localMaxV: +vmax.toFixed(3), newton: at(a), local: at(b),
+            localCharge: `stored=${b.stored.toFixed(3)} supplied=${b.supplied.toFixed(3)}` };
+        rows.push(row);
+        log(`${name}: 最大差 ${row.maxDiffV} V、local の最大 ${row.localMaxV} V、電荷 ${row.localCharge}\n   newton: ${row.newton}\n   local : ${row.local}`);
+    }
+    return rows;
+}
+
+// 配線 = 損失と遅延だけの版（wave）を確かめる。10 ps では配線をセルに分けた版（newton）と波形を比べ、
+// 粗い刻みでは SR フリップフロップの動作を見る
+async function runWave(dts = [0.01, 0.1, 1], eng = {}) {
+    const mk = eng.port ? SimEngine.createPort : SimEngine.createWave, tag = eng.port ? 'port' : 'wave';
+    const { device } = await gpu();
+    const rows = [];
+    const run = async (dt, ticks, events, batch) => {
+        const c = waveCircuit();
+        const f = SimEngine.flattenWave(c, dt, eng.alpha ?? 1, eng.sub ?? 1);
+        const probes = [c.probe.Q, c.probe.QN];
+        const s = await mk(device, f, { dt, batchCap: batch, probes, ...eng });
+        const trace = probes.map(() => new Float32Array(ticks));
+        let iters = 0;
+        for (let t = 0; t < ticks; t += batch) {
+            const ns = t * dt;
+            s.setAllInputs((i) => events.some(ev => c.switches[i] === ev.sw && ns >= ev.from && ns < ev.to));
+            const out = await s.runBatch(Math.min(batch, ticks - t));
+            probes.forEach((_, i) => trace[i].set(out.probe[i], t));
+            iters = Math.max(iters, maxOf(out.iters));
+        }
+        const info = { nodes: s.N, wires: s.W, clusters: s.NC, withParts: s.withParts, maxNodes: s.maxNodes, ring: s.ringLen, maxDelay: Math.max(...f.wireD) };
+        s.destroy();
+        return { trace, iters, info };
+    };
+    const show = (tr, dt, times) => times.map(x => `${x}ns Q=${tr[0][Math.round(x / dt) - 1].toFixed(3)} QN=${tr[1][Math.round(x / dt) - 1].toFixed(3)}`).join(' / ');
+    // 10 ps: セルに分けた版と比べる（SET 100〜200 ns）
+    const ev1 = [{ sw: 'SW1', from: 100, to: 200 }];
+    const cell = lineCircuit(0.001);
+    const ref = await runProbed(cell, 0.01, 30000, ev1, [cell.probe.Q, cell.probe.QN], 1000);
+    log(`セルに分けた版 10 ps: ${show(ref.trace, 0.01, [50, 99, 150, 190, 250, 300])}`);
+    for (const dt of dts) {
+        const ticks = Math.round(300 / dt), batch = Math.max(1, Math.round(10 / dt));
+        const w = await run(dt, ticks, ev1, batch);
+        let dv = 0, vmax = 0;
+        if (dt === 0.01) for (let i = 0; i < 2; i++) for (let t = 0; t < ticks; t++) dv = Math.max(dv, Math.abs(w.trace[i][t] - ref.trace[i][t]));
+        for (const tr of w.trace) for (const x of tr) vmax = Math.max(vmax, Math.abs(x));
+        const row = { dt, ...w.info, iters: w.iters, maxV: +vmax.toFixed(3), maxDiffV: dt === 0.01 ? +dv.toFixed(3) : null, at: show(w.trace, dt, [50, 99, 150, 190, 250, 300]) };
+        rows.push(row);
+        log(`${tag} ${dt} ns: 接点 ${row.nodes}、配線 ${row.wires}、クラスタ ${row.clusters}（部品あり ${row.withParts}、最大 ${row.maxNodes} ノード）、最大遅延 ${row.maxDelay} 刻み、反復 最大 ${row.iters}、|V| 最大 ${row.maxV}`
+            + (row.maxDiffV !== null ? `、セル版との最大差 ${row.maxDiffV} V` : '') + `\n   ${row.at}`);
+    }
+    // 粗い刻みで 12 µs: SET 3.0〜3.5 µs、RESET 7.0〜7.5 µs（正しい値は Low 0.007 V、High 5 V）
+    const ev2 = [{ sw: 'SW1', from: 3000, to: 3500 }, { sw: 'SW2', from: 7000, to: 7500 }];
+    for (const dt of dts.filter(d => d >= 0.1)) {
+        const w = await run(dt, Math.round(12000 / dt), ev2, Math.round(500 / dt));
+        const i0 = Math.round(3000 / dt);
+        let tSet = -1;
+        for (let t = i0; t < w.trace[0].length; t++) if (w.trace[0][t] > 2.5) { tSet = (t + 1) * dt - 3000; break; }
+        const end = w.trace[0].length - 1;
+        const row = { dt, long: true, iters: w.iters, tSet, low: +w.trace[0][end].toFixed(3), high: +w.trace[1][end].toFixed(3), at: show(w.trace, dt, [2900, 6900, 12000]) };
+        rows.push(row);
+        log(`${tag} ${dt} ns（12 µs）: 反復 最大 ${row.iters}\n   ${row.at}`);
+    }
+    return rows;
+}
+
+// ファンアウトの試験: 出力（VDD から rDrv kΩ）に、配線を通して入力を K 個つなぐ。
+// 入力 1 個 = 容量 cIn pF（+ rLoad kΩ で GND へ。0 なら無し）。立ち上がり（50 % 到達）の時刻と、落ち着いた電圧を見る
+async function runFanout(dt = 1, eng = {}) {
+    const { device } = await gpu();
+    const rDrv = 1, cIn = 5, cWire = 1, rows = [];
+    for (const rLoad of [0, 10]) for (const K of [1, 5, 20]) {
+        const N = 3 + K, W = K, EP = 1 + (rLoad ? K : 0);
+        const f = { N, W, EP, inputs: 0, riseNs: 0,
+            nodeC: new Float32Array(N), nodeFixed: new Float32Array(N), nodeIsFixed: new Uint8Array(N),
+            wireA: new Uint32Array(W), wireB: new Uint32Array(W), wireD: new Uint32Array(W).fill(1),
+            wireY: new Float32Array(W).fill(SimEngine.wireY(cWire * 0.15 / dt, 1, 0.15, dt, eng.alpha ?? 1, 1, cIn)), wireLoss: new Float32Array(W).fill(1),
+            partType: new Uint32Array(EP), partA: new Uint32Array(EP), partB: new Uint32Array(EP), partG: new Uint32Array(EP),
+            partP0: new Float32Array(EP), partP1: new Float32Array(EP) };
+        f.nodeFixed[0] = 5; f.nodeIsFixed[0] = 1; f.nodeIsFixed[1] = 1;      // 0 = VDD、1 = GND、2 = 出力、3.. = 入力
+        f.partA[0] = 0; f.partB[0] = 2; f.partP0[0] = rDrv;
+        for (let k = 0; k < K; k++) {
+            f.nodeC[3 + k] = cIn; f.wireA[k] = 2; f.wireB[k] = 3 + k;
+            if (rLoad) { f.partA[1 + k] = 3 + k; f.partB[1 + k] = 1; f.partP0[1 + k] = rLoad; }
+        }
+        const expectV = rLoad ? 5 * (rLoad / K) / (rDrv + rLoad / K) : 5;
+        const row = { K, rLoad, expectV: +expectV.toFixed(3) };
+        for (const [name, mk] of [['wave', SimEngine.createWave], ['port', SimEngine.createPort]]) {
+            const ticks = Math.round(2000 / dt);
+            const s = await mk(device, f, { dt, batchCap: ticks, probes: [3], ...eng });
+            const out = await s.runBatch(ticks);
+            const tr = out.probe[0], vEnd = tr[ticks - 1];
+            let t50 = -1, peak = 0;
+            for (let t = 0; t < ticks; t++) { if (t50 < 0 && tr[t] >= vEnd / 2) t50 = (t + 1) * dt; peak = Math.max(peak, tr[t]); }
+            s.destroy();
+            row[name] = { t50, vEnd: +vEnd.toFixed(3), overshoot: +(peak - vEnd).toFixed(3) };
+        }
+        rows.push(row);
+        log(`入力 ${String(K).padStart(2)} 個${rLoad ? `（各 ${rLoad} kΩ の負荷）` : ''}: 落ち着く電圧 予想 ${row.expectV} V | 行列あり: ${row.wave.vEnd} V、50 % 到達 ${row.wave.t50} ns、行き過ぎ ${row.wave.overshoot} V`
+            + ` | 関数: ${row.port.vEnd} V、50 % 到達 ${row.port.t50} ns、行き過ぎ ${row.port.overshoot} V`);
+    }
+    return rows;
+}
+
+// ブラウンアウトの試験: 電源（5 V）から rSrc kΩ を通った電源ラインに、バッファ容量 cBuf pF だけがある。
+// そこから配線で K 本に枝分かれし、各枝はスイッチと負荷 rLoad kΩ で GND へ。電源ラインが落ち着いてから、全部の枝を一斉に入れる。
+// 見るもの: 入れる前の電圧、落ち着いた電圧（予想 = 分圧）、4.5 V を割るまでの時間（バッファ容量が大きいほど遅い）
+async function runBrownout(dt = 1, eng = {}) {
+    const { device } = await gpu();
+    const rSrc = 0.05, rLoad = 0.5, limit = 4.5, rows = [];
+    for (const cBuf of [100, 10000]) for (const K of [1, 5, 20]) {
+        const N = 3 + 2 * K, W = K, EP = 1 + 2 * K;
+        const f = { N, W, EP, inputs: K, riseNs: 0,
+            nodeC: new Float32Array(N).fill(1), nodeFixed: new Float32Array(N), nodeIsFixed: new Uint8Array(N),
+            wireA: new Uint32Array(W), wireB: new Uint32Array(W), wireD: new Uint32Array(W).fill(1),
+            wireY: new Float32Array(W).fill(SimEngine.wireY(0.15 / dt, 1, 0.15, dt, eng.alpha ?? 1, cBuf, 1)), wireLoss: new Float32Array(W).fill(1),
+            partType: new Uint32Array(EP), partA: new Uint32Array(EP), partB: new Uint32Array(EP), partG: new Uint32Array(EP),
+            partP0: new Float32Array(EP), partP1: new Float32Array(EP) };
+        f.nodeFixed[0] = 5; f.nodeIsFixed[0] = 1; f.nodeIsFixed[1] = 1; f.nodeC[0] = 0; f.nodeC[1] = 0;   // 0 = 電源、1 = GND、2 = 電源ライン
+        f.nodeC[2] = cBuf;
+        f.partA[0] = 0; f.partB[0] = 2; f.partP0[0] = rSrc;                                               // 電源の内部抵抗
+        for (let k = 0; k < K; k++) {
+            const br = 3 + 2 * k, mid = br + 1;
+            f.wireA[k] = 2; f.wireB[k] = br;
+            f.partType[1 + 2 * k] = SimEngine.TYPE.SWITCH; f.partA[1 + 2 * k] = br; f.partB[1 + 2 * k] = mid; f.partG[1 + 2 * k] = k; f.partP0[1 + 2 * k] = 0.001;
+            f.partA[2 + 2 * k] = mid; f.partB[2 + 2 * k] = 1; f.partP0[2 + 2 * k] = rLoad;
+        }
+        const expectV = 5 * (rLoad / K) / (rSrc + rLoad / K);
+        const row = { K, cBuf, expectV: +expectV.toFixed(3), brownout: expectV < limit };
+        for (const [name, mk] of [['wave', SimEngine.createWave], ['port', SimEngine.createPort]]) {
+            const settle = Math.max(2000, 10 * rSrc * cBuf), pre = Math.round(settle / dt), post = pre;      // 入れる前も十分に落ち着かせる
+            const s = await mk(device, f, { dt, batchCap: Math.max(pre, post), probes: [2], ...eng });
+            const a = await s.runBatch(pre);
+            s.setAllInputs(() => true);
+            const b = await s.runBatch(post);
+            const tr = b.probe[0];
+            let tLow = -1, vMin = Infinity;
+            for (let t = 0; t < post; t++) { if (tLow < 0 && tr[t] < limit) tLow = +((t + 1) * dt).toFixed(1); vMin = Math.min(vMin, tr[t]); }
+            s.destroy();
+            row[name] = { before: +a.probe[0][pre - 1].toFixed(3), after: +tr[post - 1].toFixed(3), min: +vMin.toFixed(3), tBelow: tLow };
+        }
+        rows.push(row);
+        const show = (r) => `入れる前 ${r.before} V → ${r.after} V（最低 ${r.min} V）、${limit} V を割るまで ${r.tBelow < 0 ? '割らない' : r.tBelow + ' ns'}`;
+        log(`バッファ ${cBuf} pF、枝 ${String(K).padStart(2)} 本: 予想 ${row.expectV} V${row.brownout ? '（ブラウンアウト）' : ''}\n   行列あり: ${show(row.wave)}\n   関数    : ${show(row.port)}`);
+    }
+    return rows;
+}
+
+// パスコンの試験: 電源（5 V、内部抵抗 2 Ω、1 µs かけて立ち上げ）から長さ lenMm の配線で IC の電源端子へ。端子にパスコン cDec pF（無しなら 0.5 pF）。
+// IC の代わりに、スイッチ + 負荷 rLoad kΩ を period ns ごとに入れたり切ったりする（電流の急な変化）。
+// 見るもの: 電源端子の電圧の振れ幅（最大 − 最小）。パスコンが無いと配線のコイル成分で大きく振れ、あると小さい
+async function runDecap(dt = 1, eng = { match: true }) {
+    const { device } = await gpu();
+    const z0 = 0.15, v = 182.4, rLoad = 0.1, rSrc = 0.002, period = 100, total = 8000, settle = 4000, rows = [];
+    for (const lenMm of [20, 200]) for (const cDec of [0, 100, 100000]) {
+        // ノード: 0 = 電源、1 = GND、2 = IC の電源端子、3 = スイッチと負荷の間、4 = 電源の出口（内部抵抗 rSrc の先）
+        const f = { N: 5, W: 1, EP: 3, inputs: 1, riseNs: 1000,
+            nodeC: new Float32Array([0, 0, cDec || 0.5, 1, 1]), nodeFixed: new Float32Array([5, 0, 0, 0, 0]), nodeIsFixed: new Uint8Array([1, 1, 0, 0, 0]),
+            wireA: new Uint32Array([4]), wireB: new Uint32Array([2]), wireD: new Uint32Array(1), wireY: new Float32Array(1), wireLoss: new Float32Array([1]),
+            partType: new Uint32Array([SimEngine.TYPE.SWITCH, SimEngine.TYPE.RESISTOR, SimEngine.TYPE.RESISTOR]),
+            partA: new Uint32Array([2, 3, 0]), partB: new Uint32Array([3, 1, 4]),
+            partG: new Uint32Array(3), partP0: new Float32Array([0.001, rLoad, rSrc]), partP1: new Float32Array(3) };
+        const real = lenMm / (v * dt);
+        f.wireD[0] = Math.max(1, Math.round(real));
+        // 遅延を 1 刻みに切り上げると、配線の L と C の積が (刻み ÷ 本当の遅延)² 倍になる。それを L と C にどう割り振るかが alpha。
+        // 1 = 容量を保つ（L が増える）、0 = 特性インピーダンスを保つ（両方増える）、-1 = L を保つ（容量が増える）
+        f.wireY[0] = SimEngine.wireY(real, f.wireD[0], z0, dt, eng.alpha ?? 1, 1, cDec || 0.5);
+        const row = { lenMm, cDec };
+        for (const [name, mk] of [['wave', SimEngine.createWave], ['port', SimEngine.createPort]]) {
+            const batch = Math.round(period / dt);
+            const s = await mk(device, f, { dt, batchCap: batch, probes: [2], ...eng });
+            let lo = Infinity, hi = -Infinity;
+            for (let t = 0, k = 0; t < total; t += period, k++) {
+                s.setAllInputs(() => t >= settle - 1000 && k % 2 === 1);     // 電源が落ち着いてから入り切りを始める
+                const out = await s.runBatch(batch);
+                if (t >= settle) for (const x of out.probe[0]) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
+            }
+            s.destroy();
+            row[name] = { min: +lo.toFixed(2), max: +hi.toFixed(2), swing: +(hi - lo).toFixed(2) };
+        }
+        rows.push(row);
+        log(`配線 ${String(lenMm).padStart(3)} mm、パスコン ${cDec ? (cDec >= 1000 ? cDec / 1e6 + ' µF' : cDec + ' pF') : 'なし'}: `
+            + `行列あり 振れ幅 ${row.wave.swing} V（${row.wave.min}〜${row.wave.max}） | 関数 振れ幅 ${row.port.swing} V（${row.port.min}〜${row.port.max}）`);
+    }
+    return rows;
+}
+
+// 現実との乖離の確認。実物の基板の実測は無いので、基準は「0.1 ns 刻み・実物どおりの定数」の計算と、式で出せる値。
+// 採用する方式（行列あり、alpha = 0）を 1 / 5 / 10 ns 刻みで回して、基準と並べる
+async function runReality(dts = [1, 5, 10], alpha = 0, withRef = true) {
+    const one = async (dt, alpha) => {
+        const eng = { alpha };
+        const ff = (await runWave([dt], eng)).find(r => r.long);
+        const fo = await runFanout(dt, eng), bo = await runBrownout(dt, eng), dc = await runDecap(dt, eng);
+        const b = (c, K) => bo.find(r => r.cBuf === c && r.K === K).wave, d = (l, c) => dc.find(r => r.lenMm === l && r.cDec === c).wave.swing;
+        return { 'FF Low [V]': ff.low, 'FF High [V]': ff.high, 'FF SET から Q が 2.5 V を超えるまで [ns]': ff.tSet,
+            'ファンアウト 1 個 50 % 到達 [ns]': fo[0].wave.t50, 'ファンアウト 20 個 50 % 到達 [ns]': fo[2].wave.t50,
+            'ファンアウト 20 個（負荷あり）到達電圧 [V]': fo[5].wave.vEnd, 'ファンアウト 行き過ぎ [V]': Math.max(...fo.map(r => r.wave.overshoot)),
+            'ブラウンアウト 枝 5 本 到達電圧 [V]': b(10000, 5).after, 'ブラウンアウト 10000 pF 枝 5 本 4.5 V を割るまで [ns]': b(10000, 5).tBelow,
+            'ブラウンアウト 100 pF 枝 1 本 最低 [V]': b(100, 1).min, 'ブラウンアウト 100 pF 枝 20 本 最低 [V]': b(100, 20).min,
+            'パスコンなし 200 mm 振れ幅 [V]': d(200, 0), 'パスコン 100 pF 200 mm 振れ幅 [V]': d(200, 100), 'パスコン 0.1 µF 200 mm 振れ幅 [V]': d(200, 100000),
+            'パスコンなし 20 mm 振れ幅 [V]': d(20, 0), 'パスコン 0.1 µF 20 mm 振れ幅 [V]': d(20, 100000) };
+    };
+    const cols = withRef ? { '基準 0.1 ns': await one(0.1, 1) } : {};
+    for (const dt of dts) cols[`${dt} ns`] = await one(dt, alpha);
+    return cols;
+}
+
+// 規模ごとの速さ: フリップフロップ M 組（トランジスタ 2M 個）。伝搬モード 10 ps 刻み
+async function makeTiled(M, opt = {}) {
+    const { device } = await gpu();
+    // opt.model = 'lumped' なら集中定数（1 ネット = 1 ノード、刻み opt.dt ns。既定 1 ns）、それ以外は伝搬（10 ps）
+    if (opt.solver === 'wave' || opt.solver === 'port') {        // 配線 = 損失と遅延だけ。刻みは opt.dt ns（既定 0.01）
+        const dt = opt.dt ?? PacketSim.DEFAULTS.line.tickNs;
+        const base = SimEngine.flattenWave(waveCircuit(), dt, opt.alpha ?? 1, opt.engine?.sub ?? 1);
+        const f = SimEngine.tileWave(base, M);
+        const s = await (opt.solver === 'port' ? SimEngine.createPort : SimEngine.createWave)(device, f, { dt, batchCap: opt.batchCap ?? 4096, wg: opt.wg ?? 64, ...opt.engine });
+        return { f, base, s };
+    }
+    const lumped = opt.model === 'lumped';
+    const base = SimEngine.flatten(lumped ? PacketSim.buildCircuit(pcb, { ...PacketSim.DEFAULTS, switchOn: 0.001 }) : lineCircuit(0.001));
+    const f = SimEngine.tile(base, M);
+    const s = await (opt.solver === 'local' ? SimEngine.createLocal : SimEngine.create)(device, f, { dt: lumped ? (opt.dt ?? 1) : PacketSim.DEFAULTS.line.tickNs, batchCap: opt.batchCap ?? 4096, wg: opt.wg ?? 64, ...opt.engine });
+    return { f, base, s };
+}
+
+async function runScale(Ms = [1, 100, 1000, 2500, 10000], opt = {}) {
+    const rows = [];
+    for (const M of Ms) {
+        const { f, base, s } = await makeTiled(M, opt);
+        await s.runBatch(64);                                   // シェーダーの準備と電源投入の頭
+        const row = { M, transistors: 2 * M, nodes: f.N, lines: f.EL, parts: f.EP, clusters: s.NC, vramMB: +(s.vramBytes / 2 ** 20).toFixed(1), batches: [] };
+        for (const n of opt.sizes ?? [16, 64, 256, 1024]) {
+            let best = Infinity, enc = 0, total = 0, count = 0, out;
+            const until = performance.now() + (opt.msPerSize ?? 600);
+            do {
+                out = await s.runBatch(n);
+                if (out.ms < best) { best = out.ms; enc = out.encodeMs; }
+                total += out.ms; count++;
+            } while (performance.now() < until && count < 200);
+            const mean = total / count;
+            row.batches.push({ ticks: n, bestMs: +best.toFixed(2), meanMs: +mean.toFixed(2), encodeMs: +enc.toFixed(2),
+                usPerTick: +(mean / n * 1000).toFixed(1), ticksPerFrame: Math.floor(FRAME_MS / (mean / n)) });
+            if (mean > 1500) break;                             // これ以上まとめると Windows が GPU を落とす（約 2 秒）
+            row.identical = M > 1 ? (() => { let d = 0; for (let i = 0; i < base.N; i++) d = Math.max(d, Math.abs(out.q[i] - out.q[(M - 1) * base.N + i])); return d; })() : 0;
+            row.iters = maxOf(out.iters);
+        }
+        s.destroy();
+        rows.push(row);
+        log(`M=${M}（トランジスタ ${2 * M}、ノード ${f.N}、クラスタ ${row.clusters}、VRAM ${row.vramMB} MB）`);
+        for (const b of row.batches) log(`   ${String(b.ticks).padStart(5)} 刻み/バッチ: 平均 ${b.meanMs} ms（最短 ${b.bestMs}、うち組み立て ${b.encodeMs}） = ${b.usPerTick} µs/刻み → 1 コマ（16.7 ms）に ${b.ticksPerFrame} 刻み`);
+        log(`   組どうしの差 ${row.identical}、反復 最大 ${row.iters}`);
+    }
+    return rows;
+}
+
+// 1 コマの持ち時間（既定 16 ms。依頼者の指定）の中でバッチを 1 回まわす。
+// バッチは前のバッチが終わりしだい次を投げる（流れ作業）。刻み数は、所要時間が持ち時間の aim 倍（既定 0.8）に
+// なるよう自動で調整する。持ち時間を超えたバッチの数と、新しいバッチが届かなかったコマの数を数える。
+// opt.read = false にすると読み戻しをしない（計算だけの上限を見る）
+async function runFrames(M = 2500, seconds = 5, opt = {}) {
+    const { f, s } = await makeTiled(M, opt);
+    await s.runBatch(64);
+    const budget = opt.budgetMs ?? 16, aim = budget * (opt.aim ?? 0.8), read = opt.read ?? true, dtNs = s.dt;
+    let itersMax = 0;
+    let n = opt.ticks ?? 8, frames = 0, starved = 0, fresh = 0, ticks = 0, pressed = false, running = true;
+    const times = [], sizes = [];
+    const t0 = performance.now();
+    const frame = () => { if (!running) return; frames++; if (!fresh) starved++; fresh = 0; requestAnimationFrame(frame); };
+    requestAnimationFrame(frame);
+    while (performance.now() - t0 < seconds * 1000) {
+        if (!pressed && performance.now() - t0 > seconds * 500) { pressed = true; s.setAllInputs((i) => i % 2 === 0); }   // 途中で全部の SET を押す
+        const out = await s.runBatch(n, { read });
+        fresh++; ticks += out.ticks; times.push(out.ms); sizes.push(n);
+        if (out.iters) itersMax = Math.max(itersMax, maxOf(out.iters));
+        // 増やすときは少しずつ、超えたらすぐ減らす
+        if (!opt.ticks) n = Math.max(1, Math.min(s.batchCap, Math.floor(n * Math.min(1.1, Math.max(0.5, aim / out.ms)))  + (out.ms < aim * 0.8 ? 1 : 0)));
+    }
+    running = false;
+    const sec = (performance.now() - t0) / 1000;
+    s.destroy();
+    // 始めの 0.5 秒（刻み数の調整中）は集計から外す
+    const skip = Math.min(times.length - 1, Math.ceil(times.length * 0.5 / sec));
+    const tt = times.slice(skip).sort((a, b) => a - b), ss = sizes.slice(skip).sort((a, b) => a - b);
+    const mean = tt.reduce((x, y) => x + y, 0) / tt.length;
+    const r = { M, transistors: 2 * M, nodes: f.N, read, budgetMs: budget, seconds: +sec.toFixed(2), batches: times.length,
+        meanBatchMs: +mean.toFixed(2), p99BatchMs: +tt[Math.floor(tt.length * 0.99)].toFixed(2), maxBatchMs: +tt[tt.length - 1].toFixed(2),
+        overBudget: tt.filter(x => x > budget).length, counted: tt.length, ticksPerBatch: ss[ss.length >> 1],
+        frames, fps: +(frames / sec).toFixed(1), starvedFrames: starved,
+        ticksPerSec: Math.round(ticks / sec), simNsPerSec: +(ticks * dtNs / sec).toFixed(2), model: opt.model ?? 'line', dtNs };
+    r.iters = itersMax;
+    r.solver = opt.solver ?? 'newton';
+    if (r.solver === 'wave' || r.solver === 'port') r.model = 'wave';
+    log(`持ち時間 ${budget} ms: [${r.solver}] ${r.model} ${dtNs} ns 刻み M=${M}（トランジスタ ${2 * M}、ノード ${f.N}、読み戻し${read ? 'あり' : 'なし'}、反復 最大 ${itersMax}） バッチ ${r.ticksPerBatch} 刻み、`
+        + `平均 ${r.meanBatchMs} ms、99% ${r.p99BatchMs} ms、最長 ${r.maxBatchMs} ms、超過 ${r.overBudget} / ${r.counted} 回`
+        + ` → ${r.ticksPerSec} 刻み/秒 = ${r.simNsPerSec} ns/秒（画面 ${r.fps} コマ/秒、バッチが届かなかったコマ ${starved} / ${frames}）`);
+    return r;
+}
+
+// 時間の内訳: 配線だけ / クラスタだけ / ニュートン法 1 回だけ、で 1 刻みの時間を比べる（読み戻しなし）。
+// 電源投入から warm 刻み進めた、動きのある状態で測る
+async function runProfile(M = 2500, opt = {}) {
+    const cases = [['全部', {}], ['配線だけ', { only: 'lines' }], ['クラスタだけ', { only: 'clusters' }],
+        ['全部（ニュートン法 1 回）', { maxIt: 1 }], ['全部（ワークグループ 256）', {}, 256]];
+    const rows = [];
+    for (const [name, engine, wg] of cases) {
+        const { s } = await makeTiled(M, { engine, wg });
+        for (let i = 0; i < (opt.warm ?? 2048); i += 256) await s.runBatch(256, { read: false });
+        let total = 0, count = 0;
+        const until = performance.now() + 1500;
+        do { total += (await s.runBatch(256, { read: false })).ms; count++; } while (performance.now() < until);
+        const last = await s.runBatch(16);
+        s.destroy();
+        const us = total / count / 256 * 1000;
+        rows.push({ name, usPerTick: +us.toFixed(1), iters: maxOf(last.iters) });
+        log(`M=${M} ${name}: ${us.toFixed(1)} µs/刻み（反復 最大 ${maxOf(last.iters)}）`);
+    }
+    return rows;
+}
+
+const guard = (fn) => async () => { try { await fn(); } catch (e) { log('エラー: ' + (e.stack ?? e)); } };
+const M0 = +(new URLSearchParams(location.search).get('m') ?? 2500);
+document.getElementById('run-check').onclick = guard(() => runCheck());
+document.getElementById('run-scale').onclick = guard(() => runScale());
+document.getElementById('run-frames').onclick = guard(() => runFrames(M0));
+window.Bench = { runCheck, runScale, runFrames, runProfile, runCompare, runWave, runFanout, runBrownout, runDecap, runReality };
+</script>
+</body>
+</html>

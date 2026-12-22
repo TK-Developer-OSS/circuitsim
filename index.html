@@ -1,0 +1,1963 @@
+<!DOCTYPE html>
+<!--
+  Author: TK-Developer-OSS <tk.oss.developer@gmail.com>
+-->
+<html lang='ja'>
+<head>
+    <meta charset='UTF-8'>
+    <title>Three.js FF Circuit Sim</title>
+    <!-- Tailwind CSS v4（ブラウザ版をローカルに同梱。オフラインでも動く） -->
+    <script src='vendor/tailwindcss-browser-4.3.5.js'></script>
+    <!-- 基板データ（.kicad_pcb を tools/pcb2js.py で JS 化したもの）。?board=sr で SR フリップフロップ、既定は D フリップフロップ -->
+    <script>
+        window.BOARDS = {
+            // rom = ROM に入れるプログラム（PacketSim.Z80_PROGRAMS の名前）、scale = 最初のスケール（10 の指数。0 = 実時間）
+            z80: { file: 'z80_led.kicad_pcb.js', title: 'Z80 マイコン（8 MHz、実時間）', sub: 'Z80 + ROM + RAM + 74HC00 / 32 / 573 · z80_led.kicad_pcb',
+                   note: 'ROM のプログラムが LED を 1 個ずつ流す（8 MHz。待ちループを入れてあり、実時間で 1 個ぶんが約 0.1 秒）。RESET を押すと最初からやり直す。キーボード: R = RESET',
+                   toggle: [], keys: { RESET: 'r' }, outputs: ['Q7', 'Q6', 'Q5', 'Q4', 'Q3', 'Q2', 'Q1', 'Q0'], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
+                   // クロックで動き続ける基板: 刻みで解くときに粗くするのは 5 ns まで。追いつかないときも時間は飛ばさない（飛ばすとクロックが抜ける）
+                   solveMaxNs: 5, noSkip: true, rom: 'ledWaveSlow', scale: 0 },
+            z80fast: { file: 'z80_led.kicad_pcb.js', title: 'Z80 マイコン（8 MHz、ゆっくり見る用）', sub: 'Z80 + ROM + RAM + 74HC00 / 32 / 573 · z80_led.kicad_pcb',
+                   note: '同じ基板で、待ちループの無いプログラム（LED 1 個ぶんが回路内の 6.4 µs）。スケールを遅くして、バスの動きを見る用。RESET を押すと最初からやり直す。キーボード: R = RESET',
+                   toggle: [], keys: { RESET: 'r' }, outputs: ['Q7', 'Q6', 'Q5', 'Q4', 'Q3', 'Q2', 'Q1', 'Q0'], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
+                   solveMaxNs: 5, noSkip: true, rom: 'ledWave' },
+            // data = 基板に載せる中身のファイル（ROM と SD カード。window[dataVar] に { rom, sd } を置く。tools/gen_tizix_data.py が作る）
+            tizix: { file: 'z80_tizix.kicad_pcb.js', title: 'Z80 ボード（tizix、8 MHz、実時間）', sub: 'Z80 + ROM + RAM + FT245RL + SD カード · z80_tizix.kicad_pcb',
+                   note: 'tizix（Z80 の小さな Unix 風 OS）が ROM から起動する。コンソールは FT245RL（USB の FIFO）、ディスクは SPI でつないだ SD カード、1 kHz の割り込みでプロセスを切り替える。'
+                       + '起動のカウントダウン（約 8 秒）のあと、シェルのプロンプトが出る。コンソールをクリックするとキー入力がそこへ行く（ls、ps、cat /etc/rc など）。',
+                   toggle: [], keys: { RESET: 'F9' }, outputs: [], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
+                   solveMaxNs: 5, noSkip: true, rom: 'tizix', data: 'z80_tizix.data.js', dataVar: 'TIZIX_DATA', scale: 0 },
+            // 8088 のボード（手で配線するワイヤラッピングの基板）。KiCad の基板を tools/pcb_wirewrap.py で「パッドからパッドへ線を張った」形にしたものを読む。
+            // prepare = 回路に載せる前の手直し（代わりにする部品、ROM とカードの中身。下の PREPARE）。waveMaxNs: 0 = 線の遅延は解かない（精密版の段でも集中定数）。実時間・10 ms・1 ms の段は高速版（手続き単位）、それより遅い段は精密版。8088 は、段をまたぐと電源投入からやり直す
+            i8088: { file: 'work/8088/screen/board8088.js', title: '8088 ボード（ワイヤラッピング、4.9 MHz）', sub: '8088 + ROM + RAM + FT245 + CF カード · KiCad の基板そのまま',
+                   make: 'python -I tools/pcb_wirewrap.py <基板.kicad_pcb> work/8088/screen/board8088.js --drop U10,X2 --move X1.5=CPU_CLK',
+                   note: 'KiCad の配置のまま、ネットごとにパッドからパッドへ線を張った表示（線は裏面。実物のワイヤラッピングと同じつなぎ方）。ROM の確認用プログラムが、FT245 のコンソールへ BOOT と出し、'
+                       + 'CF カード（True IDE、8 ビット）の IDENTIFY を読んで型番とセクタ数を出し、1 セクタを書いて読み戻して OK と出す（回路の中の 12 ms。実時間の段なら一瞬）。r キーか基板のスイッチでリセット。遅い段（1 µs/秒 より遅い所）は精密版で、切り替えると電源投入からやり直す。',
+                   toggle: [], keys: { SW_Push: 'r' }, outputs: ['CPU_RESET', 'CPU_ALE', '~{CPU_RD}', '~{CPU_WR}'], waveMaxNs: 0, solveMaxNs: 1, noSkip: true, prepare: 'i8088', scale: 0,
+                   azimuth: 322 },      // 反対側から見る（KiCad の画面や実機の写真と同じ向き: 8088 が左、CF カードが右）
+            // 同じボードに、tizix の BIOS（ROM）と起動ディスク（CF カード）を載せたもの。中身は tools/gen_i88_data.py が作る（window.I88_DATA = { rom, cf }）
+            i8088t: { title: '8088 ボード（tizix の BIOS）', sub: '8088 + ROM（tizix BIOS）+ RAM + FT245 + CF カード（起動ディスク）',
+                   make: 'python -I tools/pcb_wirewrap.py <基板.kicad_pcb> work/8088/screen/board8088.js --drop U10,X2 --move X1.5=CPU_CLK',
+                   note: 'tizix の BIOS が ROM から起動し、FT245 のコンソールへ起動の文字を出して、CF カードの先頭（MBR）を読んで飛ぶ。'
+                       + 'CF カードは PC 標準の 1F0h〜1F7h。MBR、stage2 と進んで「stage2: entering kernel」まで出る。カーネルは、このボードに無い割り込みコントローラ（I/O の 21h）を読むので、そこで「浮いている線を読んだ」として止まる。',
+                   toggle: [], keys: { SW_Push: 'r' }, outputs: ['CPU_RESET', 'CPU_ALE', '~{CPU_RD}', '~{CPU_WR}'], waveMaxNs: 0, solveMaxNs: 1, noSkip: true, prepare: 'i8088', scale: 0,
+                   azimuth: 322, file: 'work/8088/screen/board8088.js', data: 'work/8088/tizix/data.js', dataVar: 'I88_DATA', dataMake: 'python -I tools/gen_i88_data.py <bios.bin> <cf.img> work/8088/tizix/data.js' },
+            alu: { file: 'alu_1g.kicad_pcb.js', title: '2 ビット ALU（1 ゲートの IC）', sub: '74LVC1G × 32 · alu_1g.kicad_pcb',
+                   note: 'ボタンはクリックで 0 / 1 を切り替える。命令 S1 S0: 00 = AND、01 = OR、10 = XOR、11 = 足し算。キーボード: 1 = A0、2 = A1、3 = B0、4 = B1、5 = S0、6 = S1、7 = CIN（押すたびに切り替え）',
+                   toggle: ['A0', 'A1', 'B0', 'B1', 'S0', 'S1', 'CIN'], keys: { A0: '1', A1: '2', B0: '3', B1: '4', S0: '5', S1: '6', CIN: '7' }, keyToggle: true,
+                   // supplyR = 電源の内部抵抗 [kΩ]（配線の遅延ありの計算だけ）。パスコンの多い基板で、電源投入のときの LC の振動を止める
+                   outputs: ['Y1', 'Y0', 'COUT'], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
+                   // スイッチの状態から、命令と正しい答えを文にする（画面に出して、LED と見比べられるようにする）
+                   describe: (on) => {
+                       const a = on('A1') * 2 + on('A0'), b = on('B1') * 2 + on('B0'), c = on('CIN'), op = on('S1') * 2 + on('S0');
+                       const y = [a & b, a | b, a ^ b, (a + b + c) & 3][op], co = (a + b + c) >> 2;
+                       return `A = ${a}、B = ${b}、CIN = ${c}、命令 ${['AND', 'OR', 'XOR', 'ADD'][op]} → 正しい答え Y = ${y}（${y >> 1}${y & 1}）、COUT = ${co}`;
+                   } },
+            dff74: { file: 'dff_74ls00.kicad_pcb.js', title: 'D フリップフロップ（74LS00）', sub: '74LS00 × 3 · dff_74ls00.kicad_pcb',
+                   note: 'CLK を押した瞬間に D を取り込む（マスター・スレーブ）。キーボード: D キー = D、C キー = CLK（押している間だけ入る。同時押しできる）。マウス: D はクリックで 0 / 1 を切り替え',
+                   // TTL は立ち上がりが速い（数 ns）ので、配線を遅延線で解くのは 100 ps 刻みまで。1 ns 以上は集中定数で解く。GND はベタ（0 V）として扱う
+                   toggle: ['D'], keys: { D: 'd', CLK: 'c' }, waveMaxNs: 0.1, groundPlane: true },
+            dff: { file: 'dff_2n7000.kicad_pcb.js', title: 'D フリップフロップ（2N7000）', sub: '2N7000 × 13 · dff_2n7000.kicad_pcb',
+                   note: 'CLK を押した瞬間に D を取り込む。キーボード: D キー = D、C キー = CLK（押している間だけ入る。同時押しできる）。マウス: D はクリックで 0 / 1 を切り替え',
+                   vthMismatch: { Q13: 0.05 }, toggle: ['D'], keys: { D: 'd', CLK: 'c' } },
+            sr:  { file: 'ff_2n7000.kicad_pcb.js', title: 'SR フリップフロップ', sub: '2N7000 × 2 · ff_2n7000.kicad_pcb',
+                   note: '押している間だけ入る。キーボード: S キー = SET、R キー = RESET。マウス: Shift + クリックで押したままにする',
+                   vthMismatch: { Q2: 0.05 }, toggle: [], keys: { SET: 's', RESET: 'r' } },
+        };
+        // 回路の選択は sessionStorage に持つ（番地は変えない）。Chrome はページの拡大率（Ctrl + ホイール）を番地ごとに覚えるので、
+        // ?board=… で切り替えると、回路ごとにパネルの大きさが変わってしまう。?board=… は確認用に残してあり、あればそちらを使う
+        window.BOARD_KEY = new URLSearchParams(location.search).get('board') ?? sessionStorage.getItem('circuitsim.board');
+        if (!BOARDS[BOARD_KEY]) BOARD_KEY = 'z80';          // 既定の回路
+        window.BOARD = BOARDS[BOARD_KEY];
+        document.write(`<script src='${BOARD.file}'><\/script>`);
+        if (BOARD.data) document.write(`<script src='${BOARD.data}'><\/script>`);
+    </script>
+    <!-- KiCad 読み込みとパケット演算（WebGPU）。file:// で動かすため普通の script で読む -->
+    <script src='sim/kicad_pcb.js'></script>
+    <script src='sim/z80.js'></script>
+    <script src='sim/i8088.js'></script>
+    <script src='sim/board8088.js'></script>
+    <script src='sim/dev.js'></script>
+    <script src='sim/packet_sim.js'></script>
+    <script src='sim/engine.js'></script>
+    <script src='sim/proc.js'></script>
+    <script>
+        // 右クリックメニューを禁止（専用ウインドウとして使うため）
+        document.addEventListener('contextmenu', (e) => e.preventDefault());
+    </script>
+</head>
+<body class='m-0 overflow-hidden bg-slate-300 font-sans'>
+    <!-- 回路の操作（左上）: スイッチと出力 -->
+    <div id='ui' class='absolute top-4 left-4 w-64 [zoom:1] select-none rounded-2xl bg-white/80 p-5 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md'>
+        <div class='flex items-center gap-2'>
+            <span class='size-2 rounded-full bg-emerald-400 ring-4 ring-emerald-400/20'></span>
+            <p class='text-[11px] font-semibold uppercase tracking-widest text-slate-500'>CircuitSim · 回路</p>
+        </div>
+        <h1 id='board-title' class='mt-2 text-lg font-semibold tracking-tight text-slate-900'></h1>
+        <p id='board-sub' class='text-xs text-slate-500'></p>
+        <!-- 回路の切り替え（ページを読み直す） -->
+        <select id='board-select' title='回路を切り替える' class='mt-2 w-full rounded-lg bg-white px-2 py-1 text-xs text-slate-700 ring-1 ring-slate-900/10'></select>
+        <p id='load-error' class='hidden mt-2 rounded-lg bg-rose-50 px-2 py-1 text-xs text-rose-600 ring-1 ring-rose-200'></p>
+        <!-- スイッチのボタン。基板のスイッチ（SW_*）から作る。押している間だけ入る -->
+        <div id='switches' class='mt-4 flex flex-wrap gap-2'></div>
+        <p id='board-note' class='mt-1.5 text-[10px] text-slate-400'></p>
+        <p id='board-status' class='hidden mt-1.5 rounded-lg bg-white px-2 py-1 font-mono text-[11px] text-slate-700 ring-1 ring-slate-900/5'></p>
+        <!-- 出力の電圧。BOARD.outputs（既定は Q と QN）のネットごとに作る。id は「ネット名の小文字-state」（q-state など） -->
+        <div id='outputs' class='mt-3 grid grid-cols-2 gap-2'></div>
+        <!-- 1 ゲートの IC を種類ごとに色分けするか（切ると灰色。既定は色分けあり）。1 ゲートの IC がある基板だけ出す -->
+        <!-- IC の足の論理レベルが High のときの見せ方。足の光（ランドとの接点）と、本体の側面の窓（LED インジケーター風） -->
+        <label id='pin-show-row' class='hidden mt-2 flex items-center gap-2 text-xs text-slate-600'>
+            <span class='shrink-0'>足の High</span>
+            <select id='pin-show' class='flex-1 rounded-lg bg-white px-2 py-1 text-xs text-slate-700 ring-1 ring-slate-900/10'>
+                <option value='both' selected>足の光と窓の両方</option>
+                <option value='glow'>足の光（接点）</option>
+                <option value='window'>窓（側面の LED）</option>
+            </select>
+        </label>
+        <label id='gate-color-row' class='hidden mt-2 flex items-center gap-2 text-xs text-slate-600'>
+            <input type='checkbox' id='gate-color' class='size-3.5 accent-sky-500' checked>
+            <span>ゲートを種類ごとに色分けする</span>
+        </label>
+        </div>
+    </div>
+
+    <!-- 時間の操作（右上）: 時刻、停止 / 再生、刻み、スケール -->
+    <div id='ui-time' class='absolute top-4 right-4 w-72 [zoom:0.875] select-none rounded-2xl bg-white/80 p-5 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md'>
+        <p class='text-[11px] font-semibold uppercase tracking-widest text-slate-500'>時間</p>
+        <div class='mt-2 rounded-xl bg-slate-50 p-3 ring-1 ring-slate-900/5'>
+            <div class='flex items-baseline justify-between'>
+                <span class='text-xs font-medium text-slate-500'>時刻</span>
+                <span class='font-mono text-2xl font-semibold tabular-nums tracking-tight text-slate-900'><span id='timecode'>0.000</span><span id='time-unit' class='ml-1 text-sm font-medium text-slate-400'>ns</span></span>
+            </div>
+            <div class='mt-1.5 flex justify-between font-mono text-[10px] text-slate-400'><span id='tick-no'>tick 0</span><span id='rate'></span></div>
+            <div class='mt-3 flex gap-1.5'>
+                <button id='play' class='flex-1 bg-white text-slate-700 ring-slate-900/10 hover:bg-slate-100 rounded-lg py-1.5 text-xs font-semibold ring-1'>停止</button>
+                <button id='reset' title='電源を入れ直す: 時刻を 0 に戻し、スイッチをすべて離して最初から計算する（スケールと刻みはそのまま）' class='flex-1 bg-white text-slate-700 ring-slate-900/10 hover:bg-slate-100 rounded-lg py-1.5 text-xs font-semibold ring-1'>リセット</button>
+            </div>
+        </div>
+        <div class='mt-3 grid grid-cols-2 gap-2 text-xs text-slate-500'>
+            <label class='col-span-2 flex flex-col gap-1'>刻み（粒度）
+                <select id='tick' class='rounded-lg bg-white px-2 py-1 text-slate-700 ring-1 ring-slate-900/10 disabled:bg-slate-100 disabled:text-slate-400'></select>
+            </label>
+            <label id='link-row' class='hidden col-span-2 flex items-center gap-2 rounded-lg transition-colors duration-700'>
+                <input type='checkbox' id='link-tick' class='size-3.5 accent-sky-500'>
+                <span>刻みをスケールに連動させる（遅くするほど細かく）</span>
+            </label>
+            <div class='col-span-2 flex flex-col gap-2'>
+                <span class='whitespace-nowrap text-sm font-semibold text-slate-700'>スケール</span>
+                <!-- 今のスケールを大きく出す: 実時間に対する倍率（10 の何乗か）と、1 秒に進む回路内の時間 -->
+                <div class='flex flex-col gap-0.5 rounded-lg bg-white px-3 py-2 ring-1 ring-slate-900/5'>
+                    <span id='scale-text' class='whitespace-nowrap font-mono text-3xl font-semibold tabular-nums tracking-tight text-slate-900'></span>
+                    <span id='scale-sub' class='font-mono text-sm font-medium text-slate-600'></span>
+                </div>
+                <!-- スライダー: 10 の指数で 0.1 刻み（左端 100 ps/秒 〜 右端 実時間）。段の間の速さを選ぶ -->
+                <input type='range' id='scale-slider' min='-10' max='0' step='0.1' title='スケール（左ほど遅い）' class='w-full accent-sky-500'>
+                <!-- 段は 7 つ。上の列（1 s / 10 ms / 1 ms）は高速版（手続き単位）、下の列（1 µs / 100 ns / 10 ns / 1 ns）は精密版（刻み）。段を変えると状態を引き継ぐ -->
+                <div id='scale-steps' class='grid grid-cols-12 gap-1 text-sm'></div>
+                <p id='scale-kind' class='text-xs text-slate-500'></p>
+            </div>
+        </div>
+        <p id='lag-note' class='hidden mt-2 rounded-lg bg-amber-50 px-2 py-1 text-xs text-amber-700 ring-1 ring-amber-300'></p>
+        <p id='engine' class='mt-3 font-mono text-[10px] leading-relaxed text-slate-400'>準備中…</p>
+    </div>
+
+    <script type='importmap'>
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script type='module'>
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // ---------------------------------------------------------------- 設定
+        const LINE = PacketSim.DEFAULTS.line;   // 配線の性能（FR-4 片面基板、10 ps で約 1.82 mm）は sim/packet_sim.js の DEFAULTS.line
+        // 計算は常時動かす（sim/engine.js の createWave。状態は VRAM に置いたまま、画面 1 コマごとに続きを進める）
+        const SIM = {
+            tickNs: 1,                                                          // 刻み。プルダウンで選ぶ。linkTick のときはスケールから自動で決まる（10 ps 〜 1 ns）。
+                                                                                // 計算がスケールに追いつかないときは、追いつくまで自動で粗くする（1 ns を超えたら集中定数）
+            tickOptions: [[0.01, '10 ps（最も細かい）'], [0.1, '100 ps（細かい）'], [1, '1 ns（標準）']],
+            solveMaxNs: BOARD.solveMaxNs ?? 100,                                                    // 刻みの上限 100 ns（集中定数）。これより速く進めたいときは、解けるだけ解いて、残りは「変化なし」として時刻だけ進める。
+                                                                                // ゲートの遅れ（10 kΩ × 数十 pF = 約 0.5 µs）より細かく解かないと、縁で取り込む回路の競争が再現できない
+                                                                                // （µs 単位で一気に解くと、D-FF の出力が中間の 2.27 / 2.22 V に落ちて戻らなかった）
+            linkTick: false,                                                    // 刻みをスケールに連動させる（既定は連動しない）
+            ticksPerSec: 20000,                                                 // 1 秒に計算する刻みの数の目安（これを超えない範囲で刻みを粗くする）
+            nsPerSec: 1e4,                                                           // 再生速度: 実時間 1 秒あたりに進める回路内の時間
+            batchMs: 12,                                                        // 1 コマの計算に使ってよい時間（16 ms の内側）
+        };
+        const SETTINGS = {
+            dot: {
+                spacingMm: LINE.cellMm, // ドットの間隔（グリッド 1 マス）
+                radiusMm: 0.45,
+                mmPerSecAt05mA: 12,    // 0.5 mA 流れているときのドットの見た目の速さの基準。スケールで変わる（dotSpeedMul）
+                maxStepFrac: 0.4,      // 1 フレームで進むのはドット間隔のこの割合まで（速すぎると逆走して見えるため）
+                minMa: 0.0005,         // これより小さい電流（0.5 µA）の区間はドットを出さない
+            },
+        };
+
+        // 色は Tailwind v4 のパレット（vendor/tailwindcss-browser-4.3.5.js の --color-* と同じ値）
+        const TW = {
+            'slate-100': 'oklch(96.8% 0.007 247.896)',
+            'slate-200': 'oklch(92.9% 0.013 255.508)',
+            'slate-300': 'oklch(86.9% 0.022 252.894)',
+            'slate-400': 'oklch(70.4% 0.04 256.788)',
+            'slate-500': 'oklch(55.4% 0.046 257.417)',
+            'slate-600': 'oklch(44.6% 0.043 257.281)',
+            'slate-700': 'oklch(37.2% 0.044 257.287)',
+            'emerald-200': 'oklch(90.5% 0.093 164.15)',
+            'amber-100': 'oklch(96.2% 0.059 95.617)',
+            'amber-200': 'oklch(92.4% 0.12 95.746)',
+            'amber-300': 'oklch(87.9% 0.169 91.605)',
+            'yellow-300': 'oklch(90.5% 0.182 98.111)',
+            'violet-300': 'oklch(81.1% 0.111 293.571)',
+            'violet-800': 'oklch(43.2% 0.232 292.759)',
+            'rose-300': 'oklch(81% 0.117 11.638)',
+            'rose-500': 'oklch(64.5% 0.246 16.439)',
+            'red-500':  'oklch(63.7% 0.237 25.331)',
+            'sky-300':  'oklch(82.8% 0.111 230.318)',
+            // 1 ゲートの IC の本体（400）とラベルの文字（800）
+            'sky-400': 'oklch(74.6% 0.16 232.661)',     'sky-800': 'oklch(44.3% 0.11 240.79)',
+            'indigo-400': 'oklch(67.3% 0.182 276.935)', 'indigo-800': 'oklch(39.8% 0.195 277.366)',
+            'emerald-400': 'oklch(76.5% 0.177 163.223)','emerald-800': 'oklch(43.2% 0.095 166.913)',
+            'teal-400': 'oklch(77.7% 0.152 181.912)',   'teal-800': 'oklch(43.7% 0.078 188.216)',
+            'rose-400': 'oklch(71.2% 0.194 13.428)',    'rose-800': 'oklch(45.5% 0.188 13.697)',
+            'gray-400': 'oklch(70.7% 0.022 261.325)',
+            'yellow-400': 'oklch(85.2% 0.199 91.936)',
+            'green-300': 'oklch(87.1% 0.15 154.449)',
+            'green-400': 'oklch(79.2% 0.209 151.711)',
+            'amber-400': 'oklch(82.8% 0.189 84.429)',   'amber-800': 'oklch(47.3% 0.137 46.201)',
+            'slate-800': 'oklch(27.9% 0.041 260.031)',
+        };
+        // oklch を three.js が扱える sRGB に変換する（ブラウザの canvas に描いて読み取る）
+        const colorCtx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 })
+            .getContext('2d', { willReadFrequently: true });
+        function tw(name) {
+            if (!TW[name]) throw new Error(`色 ${name} が TW にありません`);
+            colorCtx.clearRect(0, 0, 1, 1);
+            colorCtx.fillStyle = TW[name];
+            colorCtx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = colorCtx.getImageData(0, 0, 1, 1).data;
+            return new THREE.Color().setRGB(r / 255, g / 255, b / 255, THREE.SRGBColorSpace);
+        }
+        const mat = (name, extra = {}) => new THREE.MeshStandardMaterial({ color: tw(name), roughness: 0.6, ...extra });
+
+        // ---------------------------------------------------------------- シーン
+        const scene = new THREE.Scene();
+        scene.background = tw('slate-300'); // 床面（背景）。パステルの部品に合わせた淡いブルーグレー
+        // 正射影カメラ（VIEW_HEIGHT = 画面の縦に収まるワールド単位。1 単位 = 1 mm）
+        let VIEW_HEIGHT = 130;        // 基板を読んだあと、基板の大きさに合わせて広げる（100 mm 角で 130）
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 1, 2000);
+        camera.zoom = 1 / 0.95;       // 最初の大きさ = マウスホイールで 1 回拡大したところ（OrbitControls は 1 回で 1 / 0.95 倍）
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        document.body.appendChild(renderer.domElement);
+
+        function resize() {
+            const aspect = window.innerWidth / window.innerHeight;
+            camera.left = -VIEW_HEIGHT * aspect / 2;
+            camera.right = VIEW_HEIGHT * aspect / 2;
+            camera.top = VIEW_HEIGHT / 2;
+            camera.bottom = -VIEW_HEIGHT / 2;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+        resize();
+        window.addEventListener('resize', resize);
+
+        // 斜め上からの固定アングル（仰角 約44°、方位 約142°）
+        const ELEVATION = THREE.MathUtils.degToRad(44);
+        const AZIMUTH = THREE.MathUtils.degToRad(BOARD.azimuth ?? 142);      // 基板ごとに変えられる（BOARD.azimuth。180 足すと、反対側から見る）
+        const DIST = 500;
+        camera.position.set(
+            DIST * Math.cos(ELEVATION) * Math.sin(AZIMUTH),
+            DIST * Math.sin(ELEVATION),
+            DIST * Math.cos(ELEVATION) * Math.cos(AZIMUTH)
+        );
+        camera.lookAt(0, 0, 0);
+
+        // 操作は平面方向の移動（パン）と拡大縮小だけ。回転は禁止
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableRotate = false;
+        controls.screenSpacePanning = false; // 基板面（XZ 平面）に沿って移動
+        controls.mouseButtons = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+        controls.touches = { ONE: THREE.TOUCH.PAN, TWO: THREE.TOUCH.DOLLY_PAN };
+
+        // パステル調に見えるよう、全体を明るく柔らかく照らす。主光源はカメラ側から
+        scene.add(new THREE.HemisphereLight(0xffffff, tw('slate-300'), 2.2));
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+        dirLight.position.set(120, 200, -60);
+        scene.add(dirLight);
+
+        // ワールドグリッド（1 マス = 配線を信号が 10 ps で進む距離 ≈ 1.82 mm、5 マスごとに太線）
+        const GRID_CELL = PacketSim.DEFAULTS.line.cellMm, GRID_N = 160;
+        const minorGrid = new THREE.GridHelper(GRID_CELL * GRID_N, GRID_N, tw('slate-400'), tw('slate-400'));
+        const majorGrid = new THREE.GridHelper(GRID_CELL * GRID_N, GRID_N / 5, tw('slate-500'), tw('slate-400'));
+        minorGrid.material.transparent = true;
+        minorGrid.material.opacity = 0.3;
+        majorGrid.material.transparent = true;
+        majorGrid.material.opacity = 0.7;
+        majorGrid.position.y = 0.01; // 細線とのちらつき防止
+        scene.add(minorGrid, majorGrid);
+
+        // ---------------------------------------------------------------- 基板の描画
+        // 座標: three.js の x = KiCad の x、three.js の z = KiCad の y（下向き）。
+        // KiCad の回転（画面上で反時計回り）は three.js の rotation.y と同じ向き
+        const BOARD_T = 1.6;          // 基板の厚み
+        const BOARD_BOTTOM = 3;       // グリッド面から少し浮かせる
+        const BOARD_TOP = BOARD_BOTTOM + BOARD_T;
+        const trackY = (layer) => layer === 'F.Cu' ? BOARD_TOP + 0.03 : BOARD_BOTTOM - 0.03;
+        const padMaterials = [];      // { fp, pad, m } パッドの色
+        const viaMaterials = [];      // { via, m } ビアの色（パッドと同じく電圧で塗る）
+        const pinGlows = [];          // { fp, pad, sp, win, vth } IC の足の光と、本体の側面の窓（論理レベルが High のとき光る）
+        const bodyBox = new Map();    // fp → IC の本体の箱 { cx, cy, cz, L（x の長さ）, H, D（z の長さ）}（足の座標と同じ、部品の中の座標）
+        const WIN_ON = 'green-400', WIN_OFF = 'gray-400';   // 窓の点灯（緑）と消灯（グレー）
+        let winOn, winOff;            // 上の色（使う直前に作る）
+        const pinShowBox = document.getElementById('pin-show');   // 'both' | 'glow' | 'window'
+
+        // 足の窓: 本体の側面に付ける小さな四角。High で緑に光る（LED インジケーター風）。
+        // 画面の固定アングルで見える面に付ける: 見える側面は -z と +x。1 ゲートの IC は全部の窓を手前（-z）の側面に、足の横位置で並べる。
+        // DIP は足のある側面が見えればそこへ、見えなければ上面のその縁へ
+        function pinWindow(box, pad, front) {
+            const m = new THREE.MeshBasicMaterial({ color: tw(WIN_OFF), transparent: true, opacity: 0.9,
+                polygonOffset: true, polygonOffsetFactor: -2 });
+            const win = new THREE.Mesh(new THREE.PlaneGeometry(0.9, 0.6), m);
+            const y = box.cy - box.H / 2 + Math.min(0.6, box.H * 0.25);
+            const top = box.cy + box.H / 2 + 0.02;
+            if (front) {                                          // 手前の側面
+                win.position.set(pad.x, y, box.cz - box.D / 2 - 0.02);
+                win.rotation.y = Math.PI;
+            } else if (Math.abs(pad.y - box.cz) > box.D / 2) {    // 足が z の向きに出ている
+                const sz = Math.sign(pad.y - box.cz);
+                if (sz < 0) { win.position.set(pad.x, y, box.cz - box.D / 2 - 0.02); win.rotation.y = Math.PI; }
+                else { win.position.set(pad.x, top, box.cz + box.D / 2 - 0.5); win.rotation.x = -Math.PI / 2; }
+            } else {                                              // 足が x の向きに出ている（DIP）
+                const sx = Math.sign(pad.x - box.cx);
+                if (sx > 0) { win.position.set(box.cx + box.L / 2 + 0.02, y, pad.y); win.rotation.y = Math.PI / 2; }
+                else { win.position.set(box.cx - box.L / 2 + 0.6, top, pad.y); win.rotation.set(-Math.PI / 2, 0, Math.PI / 2); }
+            }
+            return win;
+        }
+
+        // IC の足とランドが接するところの光（入力も出力も、論理レベルが High なら黄色に光る）
+        let glowTex;
+        function pinGlow(isOut) {
+            if (!glowTex) {
+                const cv = document.createElement('canvas');
+                cv.width = cv.height = 64;
+                const cx = cv.getContext('2d');
+                const gr = cx.createRadialGradient(32, 32, 0, 32, 32, 32);
+                gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.55, 'rgba(255,255,255,0.9)'); gr.addColorStop(1, 'rgba(255,255,255,0)');   // 芯を広くして色を濃く見せる
+                cx.fillStyle = gr; cx.fillRect(0, 0, 64, 64);
+                glowTex = new THREE.CanvasTexture(cv);
+            }
+            const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: tw('yellow-400'),
+                transparent: true, depthWrite: false }));   // 加算合成だと明るい背景で白く飛ぶので、ふつうに重ねる
+            sp.renderOrder = 11;
+            sp.scale.set(1.56, 1.56, 1);
+            sp.visible = false;
+            return sp;
+        }
+        const switchButtons = {};     // 参照 → ボタンのメッシュ（押している間は沈める）
+        const ledMaterials = {};      // 参照 → LED の樹脂のマテリアル（電流で光らせる）
+        const LED_FULL_MA = 3;        // この電流で最大の明るさ
+        let LED_OFF, LED_ON;          // 消灯・点灯の色（tw() は下で定義されるので、使う直前に作る）
+
+        // 抵抗のカラーコード（値 → 第 1 色帯, 第 2 色帯, 乗数）
+        const BAND_COLORS = ['#3f3f46', '#a0522d', '#ef4444', '#fb923c', '#facc15', '#22c55e', '#3b82f6', '#a855f7', '#9ca3af', '#f8fafc'];
+        function resistorBands(value) {
+            const ohm = Math.round(PacketSim.parseValue(value) * 1000);
+            if (!(ohm >= 10)) return [BAND_COLORS[1], BAND_COLORS[0], BAND_COLORS[3]];
+            const digits = String(ohm);
+            return [BAND_COLORS[+digits[0]], BAND_COLORS[+digits[1]], BAND_COLORS[digits.length - 2]];
+        }
+
+        // 文字ラベル（常に画面の方を向くスプライト）
+        // bg を渡すと、文字の後ろに角の丸い板を敷く（配線の上でも読めるように）
+        function textSprite(text, color, bg) {
+            const cv = document.createElement('canvas');
+            cv.width = 128; cv.height = 64;
+            const cx = cv.getContext('2d');
+            cx.font = 'bold 44px ui-sans-serif, system-ui, sans-serif';
+            const tw0 = cx.measureText(text).width;          // 長い文字（IC の型番）は、幅に収まるまで小さくする
+            if (tw0 > 120) cx.font = `bold ${Math.floor(44 * 120 / tw0)}px ui-sans-serif, system-ui, sans-serif`;
+            cx.textAlign = 'center'; cx.textBaseline = 'middle';
+            if (bg) {
+                const w = Math.min(124, cx.measureText(text).width + 16);
+                cx.fillStyle = bg;
+                cx.beginPath(); cx.roundRect(64 - w / 2, 8, w, 50, 12); cx.fill();
+            }
+            cx.fillStyle = color;
+            cx.fillText(text, 64, 34);
+            const tex = new THREE.CanvasTexture(cv);
+            tex.colorSpace = THREE.SRGBColorSpace;   // 指定しないと文字の色が白っぽく飛ぶ
+            const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false }));
+            sp.renderOrder = 10;   // 半透明の GND ベタより後に描く（先に描くとベタの裏に回ったように薄くなる）
+            sp.scale.set(8, 4, 1);
+            return sp;
+        }
+
+        // 1 ゲートの IC の本体の材質。色分けの切り替えで、種類の色と灰色を入れ替える
+        const gateBodies = [];
+        const GATE_PLAIN = 'slate-500';
+        const gateColorBox = document.getElementById('gate-color');
+        function applyGateColor() {
+            for (const { m, color } of gateBodies) m.color.copy(tw(gateColorBox.checked ? color : GATE_PLAIN));
+        }
+        gateColorBox.addEventListener('change', applyGateColor);
+
+        // 板に描いた絵（Canvas）を部品の面に貼る。draw(cx, W, H) で 512 × (512 × h / w) の絵を描く
+        function canvasPlane(w, h, draw) {
+            const cv = document.createElement('canvas');
+            cv.width = 512; cv.height = Math.round(512 * h / w);
+            draw(cv.getContext('2d'), cv.width, cv.height);
+            const tex = new THREE.CanvasTexture(cv);
+            tex.colorSpace = THREE.SRGBColorSpace;
+            tex.anisotropy = 8;
+            return new THREE.Mesh(new THREE.PlaneGeometry(w, h),
+                new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.55,   // シルクも半透明（下の配線が見えるように）
+                    polygonOffset: true, polygonOffsetFactor: -1 }));
+        }
+
+        // ゲートの回路記号（MIL 形）を、足までのリード線つきで描く。
+        // pins: 足の位置（絵の幅に対する割合）。ins = 入力の足（下の縁）、out = 出力の足（上の縁）
+        function drawGateSymbol(cx, W, H, kind, pins) {
+            const base = kind.replace(/^N(?=AND|OR)/, '').replace(/^NOT$/, 'BUF');
+            const bubble = /^N(AND|OR)$|^NOT$/.test(kind);
+            const s = H * 0.42, ym = H * 0.4;                    // 記号の高さと中心
+            const xe = pins.out * W - H * 0.08 - (bubble ? s * 0.18 : 0);   // 本体の右端（出力の足の少し手前）
+            const x0 = xe - s * 1.3;                             // 本体の左端
+            const y0 = ym - s / 2, y1 = ym + s / 2, r = s * 0.09;
+            cx.strokeStyle = '#ffffff'; cx.lineWidth = H * 0.05; cx.lineJoin = 'round'; cx.lineCap = 'round';
+            cx.beginPath();
+            const inY = base === 'BUF' ? [ym] : [ym - s * 0.25, ym + s * 0.25];
+            let inX;                                             // 入力の線が本体に届く x
+            if (base === 'AND') {
+                cx.moveTo(x0, y0); cx.lineTo(x0 + s * 0.8, y0);
+                cx.arc(x0 + s * 0.8, ym, s / 2, -Math.PI / 2, Math.PI / 2);
+                cx.lineTo(x0, y1); cx.closePath();
+                inX = () => x0;
+            } else if (base === 'BUF') {
+                cx.moveTo(x0 + s * 0.2, y0); cx.lineTo(xe, ym); cx.lineTo(x0 + s * 0.2, y1); cx.closePath();
+                inX = () => x0 + s * 0.2;
+            } else {                                             // OR と XOR
+                cx.moveTo(x0, y0);
+                cx.quadraticCurveTo(x0 + s * 0.9, y0, xe, ym);
+                cx.quadraticCurveTo(x0 + s * 0.9, y1, x0, y1);
+                cx.quadraticCurveTo(x0 + s * 0.3, ym, x0, y0);
+                inX = () => x0 + s * 0.12;
+                if (base === 'XOR') {
+                    cx.moveTo(x0 - s * 0.15, y0);
+                    cx.quadraticCurveTo(x0 + s * 0.15, ym, x0 - s * 0.15, y1);
+                }
+            }
+            // 入力のリード: 本体の左から横へ出て、足の位置で下の縁へ下りる（上の入力ほど遠い足へ）
+            const ins = [...pins.ins].sort((p, q) => p - q);
+            inY.forEach((y, k) => {
+                const xp = ins[k] * W;
+                cx.moveTo(inX(y), y); cx.lineTo(xp, y); cx.lineTo(xp, H);
+            });
+            // 出力のリード: 本体の右から横へ出て、足の位置で上の縁へ上がる
+            const xo = bubble ? xe + 2 * r : xe, xq = pins.out * W;
+            cx.moveTo(xo, ym); cx.lineTo(xq, ym); cx.lineTo(xq, 0);
+            cx.stroke();
+            if (bubble) { cx.beginPath(); cx.arc(xe + r, ym, r, 0, Math.PI * 2); cx.stroke(); }
+        }
+
+        // 部品の側面に書く文字（白い太字。面いっぱいに収める）
+        function drawSideText(cx, W, H, text) {
+            let size = H * 0.8;
+            cx.font = `bold ${size}px ui-sans-serif, system-ui, sans-serif`;
+            const tw0 = cx.measureText(text).width;
+            if (tw0 > W * 0.9) { size *= W * 0.9 / tw0; cx.font = `bold ${size}px ui-sans-serif, system-ui, sans-serif`; }
+            cx.textAlign = 'center'; cx.textBaseline = 'middle'; cx.fillStyle = '#ffffff';
+            cx.fillText(text, W / 2, H / 2 + size * 0.05);
+        }
+
+        // パッド形状（上から見た輪郭 + 穴）
+        function padShape(p) {
+            const s = new THREE.Shape();
+            if (p.shape === 'rect') {
+                s.moveTo(-p.w / 2, -p.h / 2); s.lineTo(p.w / 2, -p.h / 2);
+                s.lineTo(p.w / 2, p.h / 2); s.lineTo(-p.w / 2, p.h / 2); s.closePath();
+            } else if (p.shape === 'circle' || p.w === p.h) {
+                s.absarc(0, 0, p.w / 2, 0, Math.PI * 2, false);
+            } else { // oval（長円）
+                const r = Math.min(p.w, p.h) / 2, l = (Math.max(p.w, p.h) - 2 * r) / 2;
+                if (p.h > p.w) { s.absarc(0, -l, r, Math.PI, 0, false); s.absarc(0, l, r, 0, Math.PI, false); }
+                else { s.absarc(l, 0, r, -Math.PI / 2, Math.PI / 2, false); s.absarc(-l, 0, r, Math.PI / 2, Math.PI * 1.5, false); }
+            }
+            if (p.drill) {
+                const hole = new THREE.Path();
+                hole.absarc(0, 0, p.drill / 2, 0, Math.PI * 2, true);
+                s.holes.push(hole);
+            }
+            return s;
+        }
+
+        // 1 ゲートの IC の色（種類ごと。見分けやすさのため）
+        const GATE_COLOR = { AND: 'sky-400', NAND: 'indigo-400', OR: 'emerald-400', NOR: 'teal-400', XOR: 'rose-400', NOT: 'amber-400', BUF: 'slate-400' };
+        // 部品の簡易 3D 形状（KiCad の 3D モデルを入れるまでの代わり）。ローカル座標 = KiCad のフットプリント座標
+        function partBody(fp) {
+            const g = new THREE.Group();
+            const lib = fp.lib.split(':')[1] ?? fp.lib;
+            const metal = () => mat('slate-200', { metalness: 0.5 });
+            const legMat = () => mat('slate-200', { metalness: 0.5, transparent: true, opacity: 0.45, depthWrite: false });   // 1 ゲートの IC の足（半透明）
+            if (lib.startsWith('TO-92')) {
+                const s = new THREE.Shape();
+                s.absarc(0, 0, 2.3, 0, Math.PI, true); s.closePath();   // 平らな面が +y（KiCad の下側）
+                const geo = new THREE.ExtrudeGeometry(s, { depth: 4.5, bevelEnabled: false, curveSegments: 24 });
+                geo.rotateX(Math.PI / 2);   // 押し出し方向を上（+y）に。shape の y → three.js の z
+                const m = new THREE.Mesh(geo, mat('slate-600'));
+                m.position.set(1.27, 7, 0.6);
+                g.add(m);
+                for (const p of fp.pads) {   // 足
+                    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.45, 2.5, 0.4), metal());
+                    leg.position.set(p.x, 1.25, p.y);
+                    g.add(leg);
+                }
+            } else if (lib.startsWith('R_Axial')) {
+                const body = new THREE.Mesh(new THREE.CapsuleGeometry(1.2, 4, 8, 24), mat('amber-100'));
+                body.rotation.z = Math.PI / 2;
+                body.position.set(3.81, 1.4, 0);
+                g.add(body);
+                // 例: 10k = 茶 黒 橙 金、1k = 茶 黒 赤 金
+                const [b1, b2, b3] = resistorBands(fp.value);
+                [[b1, 2.0], [b2, 2.9], [b3, 3.8], ['#d4a017', 5.4]].forEach(([c, x]) => {
+                    const band = new THREE.Mesh(new THREE.CylinderGeometry(1.22, 1.22, 0.45, 24),
+                        new THREE.MeshStandardMaterial({ color: c, roughness: 0.6 }));
+                    band.rotation.z = Math.PI / 2;
+                    band.position.set(x + 0.2, 1.4, 0);
+                    g.add(band);
+                });
+                for (const x of [0, 7.62]) {   // リード線
+                    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.4, 8), metal());
+                    leg.position.set(x, 0.7, 0);
+                    const lead = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.6, 8), metal());
+                    lead.rotation.z = Math.PI / 2;
+                    lead.position.set(x === 0 ? 0.6 : 7.02, 1.4, 0);
+                    g.add(leg, lead);
+                }
+            } else if (lib.startsWith('SW_PUSH')) {
+                // 本体とボタンは半透明（下を通る配線と足が透けて見えるように）
+                const body = new THREE.Mesh(new THREE.BoxGeometry(6, 3.5, 6), mat('slate-100', { transparent: true, opacity: 0.4, depthWrite: false }));
+                body.position.set(3.25, 1.75, 2.25);
+                const btn = new THREE.Mesh(new THREE.CylinderGeometry(1.75, 1.75, 1.5, 32), mat('violet-300', { transparent: true, opacity: 0.7, depthWrite: false }));
+                btn.position.set(3.25, 4.25, 2.25);
+                switchButtons[fp.ref] = btn;
+                const edge = new THREE.LineSegments(new THREE.EdgesGeometry(body.geometry),   // 輪郭（半透明でも形が分かるように）
+                    new THREE.LineBasicMaterial({ color: tw('slate-500'), transparent: true, opacity: 0.8 }));
+                edge.position.copy(body.position);
+                g.add(body, btn, edge);
+                // 入力の名前（部品の値。A0、CLK など）。パネルのボタンと同じ名前
+                const label = textSprite(fp.value, tw('violet-800').getStyle(), 'rgba(255, 255, 255, 0.85)');
+                label.scale.set(12, 6, 1);
+                label.position.set(3.25, 11, 2.25);
+                g.add(label);
+            } else if (lib.startsWith('LED_')) {
+                // 5 mm 砲弾型。中心はパッド 1 と 2 の中間
+                const m = new THREE.MeshStandardMaterial({ color: tw('rose-300'), roughness: 0.25,
+                    transparent: true, opacity: 0.9, emissive: tw('rose-500'), emissiveIntensity: 0 });
+                ledMaterials[fp.ref] = m;
+                const flange = new THREE.Mesh(new THREE.CylinderGeometry(2.9, 2.9, 1, 32), m);
+                flange.position.set(1.27, 1.5, 0);
+                const body = new THREE.Mesh(new THREE.CylinderGeometry(2.5, 2.5, 5, 32), m);
+                body.position.set(1.27, 4.5, 0);
+                const dome = new THREE.Mesh(new THREE.SphereGeometry(2.5, 32, 16, 0, Math.PI * 2, 0, Math.PI / 2), m);
+                dome.position.set(1.27, 7, 0);
+                g.add(flange, body, dome);
+                for (const p of fp.pads) {
+                    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 1, 8), metal());
+                    leg.position.set(p.x, 0.5, p.y);
+                    g.add(leg);
+                }
+                const label = textSprite(fp.value.replace(/^LED_/, ''), '#475569');
+                label.position.set(1.27, 14, 0);
+                g.add(label);
+            } else if (lib.startsWith('GATE_')) {
+                // 1 ゲートの IC（SOT-23-5 の形を 2.54 mm ピッチに広げたもの）。本体をゲートの種類で色分けし、
+                // 上面に回路記号、画面の手前を向く側面（5・4 番ピンの側）に種類の名前（AND など）を書く
+                const label = PacketSim.IC_MODELS[fp.value]?.label ?? fp.value;
+                const color = GATE_COLOR[label] ?? 'slate-600';
+                const xs = fp.pads.map(p => p.x), zs = fp.pads.map(p => p.y);
+                const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...zs), z1 = Math.max(...zs);
+                const L = x1 - x0 + 1.6, D = z1 - z0 - 3.2, H = 2.0, B = 0.4;   // 本体の長さ・奥行き・高さ・浮き（足が見えるように奥行きを詰める）
+                const cxm = (x0 + x1) / 2, czm = (z0 + z1) / 2;
+                // 本体は半透明（下を通る配線が透けて見えるように）
+                const bodyMat = mat(color, { transparent: true, opacity: 0.35, depthWrite: false });
+                gateBodies.push({ m: bodyMat, color });   // 色分けの切り替え（applyGateColor）で色を変える
+                const body = new THREE.Mesh(new THREE.BoxGeometry(L, H, D), bodyMat);
+                body.position.set(cxm, B + H / 2, czm);
+                bodyBox.set(fp, { cx: cxm, cy: B + H / 2, cz: czm, L, H, D });   // 足の窓（LED インジケーター風）を側面に付けるため
+                const dot = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.05, 16), mat('slate-100'));   // 1 番ピンの印
+                const p1 = fp.pads.find(p => p.num === '1') ?? fp.pads[0];
+                dot.position.set(p1.x + 0.1, B + H + 0.03, czm + Math.sign(p1.y - czm) * (D / 2 - 0.5));
+                g.add(body, dot);
+                for (const p of fp.pads) {   // ガルウイングの足: 本体の側面から横へ出て、パッドへ下りる
+                    const out = Math.sign(p.y - czm), edge = czm + out * D / 2;
+                    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.25, Math.abs(p.y - edge) + 0.2), legMat());
+                    arm.position.set(p.x, B + 0.6, (p.y + edge) / 2);
+                    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.5, B + 0.7, 0.3), legMat());
+                    foot.position.set(p.x, (B + 0.7) / 2, p.y);
+                    g.add(arm, foot);
+                }
+                // 上面: 入力（1・2 番ピン、x が小さい側）が絵の左、出力（4 番ピン）が絵の右になるよう、回さずに上へ向ける
+                // 足の位置を絵の幅の割合にする（入力 = 1・2 番。1 入力のゲートは 2 番だけ。出力 = 4 番）
+                const SW = L - 0.2, frac = (num) => (fp.pads.find(p => p.num === num).x - (cxm - SW / 2)) / SW;
+                const ins = (label === 'NOT' || label === 'BUF') ? [frac('2')] : [frac('1'), frac('2')];
+                const sym = canvasPlane(SW, D - 0.1, (cx, W, Hc) => drawGateSymbol(cx, W, Hc, label, { ins, out: frac('4') }));
+                sym.rotation.set(-Math.PI / 2, 0, 0);
+                sym.position.set(cxm, B + H + 0.01, czm);
+                // 側面: 画面の手前（-z）を向く面。基板が 180 度回って見えるので、文字も y 軸で回す
+                const side = canvasPlane(L - 0.4, H - 0.2, (cx, W, Hc) => drawSideText(cx, W, Hc, label));
+                side.rotation.set(0, Math.PI, 0);
+                side.position.set(cxm, B + H / 2, czm - D / 2 - 0.01);
+                g.add(sym, side);
+            } else if (lib.startsWith('DIP-')) {
+                // DIP の IC。1 番ピンが原点、ピンは 2 列（x = 0 と 7.62）
+                const xs = fp.pads.map(p => p.x), ys = fp.pads.map(p => p.y);
+                const w = Math.max(...xs) - Math.min(...xs), len = Math.max(...ys) - Math.min(...ys);
+                const body = new THREE.Mesh(new THREE.BoxGeometry(w - 1.2, 3.3, len + 2.4), mat('slate-700'));
+                bodyBox.set(fp, { cx: w / 2, cy: 2.4, cz: len / 2, L: w - 1.2, H: 3.3, D: len + 2.4 });
+                body.position.set(w / 2, 2.4, len / 2);
+                const notch = new THREE.Mesh(new THREE.CylinderGeometry(0.8, 0.8, 0.1, 24), mat('slate-500'));   // 1 番ピン側の切り欠き
+                notch.position.set(w / 2, 4.06, -0.6);
+                g.add(body, notch);
+                for (const p of fp.pads) {
+                    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.3, 2.6, 0.5), metal());
+                    leg.position.set(p.x, 1.3, p.y);
+                    const shoulder = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.3, 1.2), metal());
+                    shoulder.position.set(p.x === 0 ? 0.3 : w - 0.3, 2.5, p.y);
+                    g.add(leg, shoulder);
+                }
+                const label = textSprite(PacketSim.IC_MODELS[fp.value]?.label ?? fp.value, '#1e293b', 'rgba(255, 255, 255, 0.85)');
+                label.scale.set(12, 6, 1);
+                label.position.set(w / 2, 8, len / 2);
+                g.add(label);
+            } else if (lib.startsWith('Oscillator')) {
+                // 缶の発振器（足は四隅の 4 本）
+                const xs = fp.pads.map(p => p.x), ys = fp.pads.map(p => p.y);
+                const w = Math.max(...xs) - Math.min(...xs), len = Math.max(...ys) - Math.min(...ys);
+                const can = new THREE.Mesh(new THREE.BoxGeometry(w + 5, 5, len + 5), mat('slate-300', { metalness: 0.6, roughness: 0.35 }));
+                can.position.set(w / 2, 3.3, len / 2);
+                bodyBox.set(fp, { cx: w / 2, cy: 3.3, cz: len / 2, L: w + 5, H: 5, D: len + 5 });
+                g.add(can);
+                for (const p of fp.pads) {
+                    const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 1.6, 8), metal());
+                    leg.position.set(p.x, 0.8, p.y);
+                    g.add(leg);
+                }
+                const label = textSprite(PacketSim.IC_MODELS[fp.value]?.label ?? fp.value, '#1e293b', 'rgba(255, 255, 255, 0.85)');
+                label.scale.set(12, 6, 1);
+                label.position.set(w / 2, 10, len / 2);
+                g.add(label);
+            } else if (lib.startsWith('PinHeader')) {
+                // 台は、足の並び（1 列でも 2 列でも）を囲む大きさ
+                const xs = fp.pads.map(p => p.x), ys = fp.pads.map(p => p.y);
+                const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...ys), z1 = Math.max(...ys);
+                const base = new THREE.Mesh(new THREE.BoxGeometry(x1 - x0 + 2.5, 2.5, z1 - z0 + 2.5), mat('slate-700'));
+                base.position.set((x0 + x1) / 2, 1.25, (z0 + z1) / 2);
+                g.add(base);
+                for (const p of fp.pads) {
+                    const pin = new THREE.Mesh(new THREE.BoxGeometry(0.64, 8.5, 0.64), mat('amber-300', { metalness: 0.4 }));
+                    pin.position.set(p.x, 4.25, p.y);
+                    g.add(pin);
+                }
+            } else if (lib.startsWith('PinSocket')) {
+                // IC の下のソケット（ワイヤラッピング用）。IC の本体と重なるので、何も描かない
+            } else if (fp.pads.length) {
+                // 形を作っていない部品（コンデンサ、ダイオード、表面実装のトランジスタ、カードのコネクタなど）: パッドを囲む半透明の箱と、名前
+                const xs = fp.pads.map(p => p.x), ys = fp.pads.map(p => p.y);
+                const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...ys), z1 = Math.max(...ys);
+                const big = fp.pads.length > 8, H = big ? 4 : 2.5;
+                const body = new THREE.Mesh(new THREE.BoxGeometry(x1 - x0 + 2, H, z1 - z0 + 2), mat(big ? 'slate-500' : 'amber-300', { transparent: true, opacity: 0.45, depthWrite: false }));
+                body.position.set((x0 + x1) / 2, 0.8 + H / 2, (z0 + z1) / 2);
+                g.add(body);
+                if (big) {
+                    const label = textSprite(fp.value, '#1e293b', 'rgba(255, 255, 255, 0.85)');
+                    label.scale.set(12, 6, 1);
+                    label.position.set((x0 + x1) / 2, 9, (z0 + z1) / 2);
+                    g.add(label);
+                }
+            }
+            return g;
+        }
+
+        // ---------------------------------------------------------------- 部品のまとめ描き
+        // 部品の足や本体は 1 個ずつ別の Mesh で作る（書きやすさのため）。そのまま描くと、IC の多い基板では描画の呼び出しが 2,000 回を超えて、同じ GPU で回している計算を押す。
+        // 組み立てたあとで、動かない不透明の形を材質（色・粗さ・金属らしさ・面）ごとに 1 個の形へ焼き込む。半透明のもの（色や位置が変わる LED、スイッチ、1 ゲートの IC の本体を含む）と、絵を貼った板はそのまま残す
+        function mergeStatic(root) {
+            root.updateMatrixWorld(true);
+            const inv = new THREE.Matrix4().copy(root.matrixWorld).invert(), mx = new THREE.Matrix4(), nm = new THREE.Matrix3(), v = new THREE.Vector3();
+            const groups = new Map();
+            root.traverse((o) => {
+                if (!o.isMesh || o.isInstancedMesh) return;
+                const m = o.material;
+                if (!m.isMeshStandardMaterial || m.transparent || m.map) return;
+                const key = `${m.color.getHex()}:${m.roughness}:${m.metalness}:${m.side}`;
+                let g = groups.get(key);
+                if (!g) groups.set(key, g = { m, pos: [], nor: [], meshes: [] });
+                const geo = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry;
+                mx.multiplyMatrices(inv, o.matrixWorld); nm.getNormalMatrix(mx);
+                const P = geo.attributes.position, N = geo.attributes.normal;
+                for (let i = 0; i < P.count; i++) {
+                    v.fromBufferAttribute(P, i).applyMatrix4(mx); g.pos.push(v.x, v.y, v.z);
+                    v.fromBufferAttribute(N, i).applyMatrix3(nm).normalize(); g.nor.push(v.x, v.y, v.z);
+                }
+                if (geo !== o.geometry) geo.dispose();
+                g.meshes.push(o);
+            });
+            for (const g of groups.values()) {
+                if (g.meshes.length < 2) continue;
+                const geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.Float32BufferAttribute(g.pos, 3));
+                geo.setAttribute('normal', new THREE.Float32BufferAttribute(g.nor, 3));
+                const mesh = new THREE.Mesh(geo, g.m);
+                mesh.frustumCulled = false;
+                root.add(mesh);
+                for (const o of g.meshes) { o.parent.remove(o); o.geometry.dispose(); }
+            }
+        }
+        // IC の足の窓と光も、1 個ずつ別に描かずにまとめる。窓 = InstancedMesh 1 個（色を 1 個ずつ変える）、光 = カメラの方を向けた板の InstancedMesh 1 個（High の足の分だけ並べる）
+        let winInst = null, glowInst = null;
+        function batchPins(root) {
+            root.updateMatrixWorld(true);
+            const inv = new THREE.Matrix4().copy(root.matrixWorld).invert(), mx = new THREE.Matrix4();
+            const wins = pinGlows.filter(it => it.win);
+            if (wins.length) {
+                winInst = new THREE.InstancedMesh(new THREE.PlaneGeometry(0.9, 0.6),
+                    new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9, polygonOffset: true, polygonOffsetFactor: -2 }), wins.length);
+                wins.forEach((it, i) => {
+                    mx.multiplyMatrices(inv, it.win.matrixWorld);
+                    winInst.setMatrixAt(i, mx); winInst.setColorAt(i, it.win.material.color);
+                    it.wi = i;
+                    it.win.parent.remove(it.win); it.win.geometry.dispose(); it.win.material.dispose();
+                });
+                winInst.frustumCulled = false;
+                root.add(winInst);
+            }
+            for (const it of pinGlows) { it.pos = it.sp.getWorldPosition(new THREE.Vector3()).applyMatrix4(inv); it.sp.parent.remove(it.sp); it.sp.material.dispose(); }
+            if (pinGlows.length) {
+                glowInst = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1),
+                    new THREE.MeshBasicMaterial({ map: glowTex, color: tw('yellow-400'), transparent: true, depthWrite: false }), pinGlows.length);   // 加算合成だと明るい背景で白く飛ぶので、ふつうに重ねる
+                glowInst.renderOrder = 11;
+                glowInst.count = 0;
+                glowInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+                glowInst.frustumCulled = false;
+                root.add(glowInst);
+            }
+        }
+
+        // ---------------------------------------------------------------- 銅箔のまとめ描き（インスタンス描画）
+        // 配線の帯と折れ目、ランド、ビアは数が多い。1 個ずつ別の Mesh にすると描画の呼び出しが 2,000 回を超え、
+        // 同じ GPU で回している計算を押す。形ごとに InstancedMesh 1 個にまとめ、色は 1 個ずつ instanceColor で変える。
+        // 色の受け皿（copperSlot）は Material の代わり: paint() が .color を書き、flushCopper() が各インスタンスへ写す。
+        const copperSlots = [];
+        const copperMeshes = [];
+        const copperSlot = () => { const h = { color: tw('amber-300'), members: [] }; copperSlots.push(h); return h; };
+        const COPPER_INST_MAT = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.6, metalness: 0.2, side: THREE.DoubleSide });
+        const UNIT_STRIP = new THREE.BoxGeometry(1, 0.04, 1);
+        const UNIT_CAP = new THREE.CylinderGeometry(0.5, 0.5, 0.04, 16);
+        const UNIT_BARREL = new THREE.CylinderGeometry(1, 1, 1, 16, 1, true);
+        function copperBatch(parent) {
+            const kinds = new Map();   // 形の名前 → { geo, items: [[matrix, slot]] }
+            const tmp = new THREE.Object3D();
+            return {
+                // pos / rotY / scale は parent の座標。base（Matrix4）があれば、その中の局所座標として扱う
+                add(key, makeGeo, slot, pos, rotY = 0, scale = [1, 1, 1], base = null) {
+                    let k = kinds.get(key);
+                    if (!k) kinds.set(key, k = { geo: makeGeo(), items: [] });
+                    tmp.position.set(...pos); tmp.rotation.set(0, rotY, 0); tmp.scale.set(...scale); tmp.updateMatrix();
+                    k.items.push([base ? base.clone().multiply(tmp.matrix) : tmp.matrix.clone(), slot]);
+                },
+                build() {
+                    for (const { geo, items } of kinds.values()) {
+                        const im = new THREE.InstancedMesh(geo, COPPER_INST_MAT, items.length);
+                        items.forEach(([mx, slot], i) => { im.setMatrixAt(i, mx); im.setColorAt(i, slot.color); slot.members.push([im, i]); });
+                        im.frustumCulled = false;
+                        parent.add(im);
+                        copperMeshes.push(im);
+                    }
+                },
+            };
+        }
+        function flushCopper() {
+            for (const h of copperSlots) for (const [im, i] of h.members) im.setColorAt(i, h.color);
+            for (const im of copperMeshes) im.instanceColor.needsUpdate = true;
+        }
+
+        // 折れ線の配線（帯 + 頂点の円）
+        function addTrackMeshes(batch, pts, width, yy, m) {
+            for (let i = 1; i < pts.length; i++) {
+                const a = pts[i - 1], b = pts[i];
+                const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+                if (len < 1e-6) continue;
+                batch.add('strip', () => UNIT_STRIP, m, [(a.x + b.x) / 2, yy, (a.y + b.y) / 2], -Math.atan2(dy, dx), [len, 1, width]);
+            }
+            for (const p of pts) batch.add('cap', () => UNIT_CAP, m, [p.x, yy, p.y], 0, [width, 1, width]);
+        }
+
+        function buildBoard(pcb, simPcb = pcb) {
+            const simFp = new Map(simPcb.footprints.map(f => [f.ref, f]));      // 計算に載る部品（値が代わりの部品になっていることがある）
+            const { x0, y0, x1, y1 } = pcb.board;
+            const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+            const root = new THREE.Group();
+            root.position.set(-cx, 0, -cy);   // 基板中央をワールド原点に
+            scene.add(root);
+
+            // 基板（半透明にして、裏面 B.Cu の配線を透かして見せる）
+            const board = new THREE.Mesh(
+                new THREE.BoxGeometry(x1 - x0, BOARD_T, y1 - y0),
+                mat('emerald-200', { transparent: true, opacity: 0.35, depthWrite: false }));
+            board.position.set(cx, BOARD_BOTTOM + BOARD_T / 2, cy);
+            board.renderOrder = 1;
+            root.add(board);
+
+            const batch = copperBatch(root);   // ランドとビア（最後に build）
+
+            // ベタ（KiCad が塗りつぶした多角形。穴は切れ込みでつないだ 1 本の輪郭なので Shape 1 個で描ける）
+            const zoneMat = mat('amber-200', { metalness: 0.2, side: THREE.DoubleSide, transparent: true, opacity: 0.55 });
+            for (const z of pcb.zones ?? []) {
+                for (const poly of z.filled) {
+                    const geo = new THREE.ShapeGeometry(new THREE.Shape(poly.map(([x, y]) => new THREE.Vector2(x, y))));
+                    geo.rotateX(Math.PI / 2);
+                    const mesh = new THREE.Mesh(geo, zoneMat);
+                    // 配線より少し基板寄りに置き、配線がベタの上に見えるようにする
+                    mesh.position.y = (trackY(z.layer) + (z.layer === 'F.Cu' ? BOARD_TOP : BOARD_BOTTOM)) / 2;
+                    root.add(mesh);
+                }
+            }
+
+            // フットプリント（パッドは表裏両面、部品本体は表面）
+            for (const fp of pcb.footprints) {
+                const g = new THREE.Group();
+                g.position.set(fp.x, BOARD_TOP, fp.y);
+                g.rotation.y = THREE.MathUtils.degToRad(fp.rot);
+                root.add(g);
+                g.updateMatrix();
+                for (const p of fp.pads) {
+                    const key = `pad:${p.shape}:${p.w}:${p.h}:${p.drill ?? 0}`;
+                    const makeGeo = () => new THREE.ShapeGeometry(padShape(p), 16).rotateX(Math.PI / 2);   // XY 平面 → XZ 平面（shape の y = KiCad の y）
+                    const m = copperSlot(), mb = copperSlot();   // 表のランド（と穴のめっき）、裏のランド
+                    padMaterials.push({ fp, pad: p, m, mb });
+                    if (p.drill) {   // スルーホール: 穴の内側のめっき（表と裏のランドをつなぐ筒）
+                        const r = p.drill / 2;
+                        batch.add('barrel', () => UNIT_BARREL, m, [p.x, -BOARD_T / 2, p.y], 0, [r, BOARD_T + 0.08, r], g.matrix);
+                    }
+                    for (const yy of p.drill ? [0.04, -BOARD_T - 0.04] : [0.04]) {   // 表面実装（穴なし）のランドは表だけ
+                        batch.add(key, makeGeo, yy > 0 ? m : mb, [p.x, yy, p.y], 0, [1, 1, 1], g.matrix);
+                    }
+                }
+                g.add(partBody(fp));
+                const model = simPcb === pcb ? PacketSim.IC_MODELS[fp.value] : fp.ref !== 'REF**' && PacketSim.IC_MODELS[simFp.get(fp.ref)?.value];
+                if (model) {   // IC の入力と出力の足に、High のとき光る玉を置く（足がランドに接する高さ）
+                    const vth = (PacketSim.DEFAULTS[model.elec] ?? {}).vth ?? PacketSim.DEFAULTS.vdd / 2;
+                    for (const [nums, isOut] of [[model.inputs, false], [model.outputs, true]]) {
+                        for (const num of nums) {
+                            const pad = fp.pads.find(p => p.num === num);
+                            if (!pad) continue;
+                            const sp = pinGlow(isOut);
+                            sp.position.set(pad.x, 0.6, pad.y);
+                            g.add(sp);
+                            const box = bodyBox.get(fp), win = box ? pinWindow(box, pad, (fp.lib.split(':')[1] ?? fp.lib).startsWith('GATE_')) : null;
+                            if (win) g.add(win);
+                            pinGlows.push({ fp, pad, sp, win, vth, isOut });
+                        }
+                    }
+                }
+            }
+            // ビア（表と裏のリングと、間のめっきの筒）
+            for (const v of pcb.vias ?? []) {
+                const m = copperSlot(), mb = copperSlot();   // 表のリングとめっきの筒、裏のリング
+                viaMaterials.push({ via: v, m, mb });
+                const makeRing = () => {
+                    const ring = new THREE.Shape();
+                    ring.absarc(0, 0, v.size / 2, 0, Math.PI * 2, false);
+                    const hole = new THREE.Path();
+                    hole.absarc(0, 0, v.drill / 2, 0, Math.PI * 2, true);
+                    ring.holes.push(hole);
+                    return new THREE.ShapeGeometry(ring, 16).rotateX(Math.PI / 2);
+                };
+                for (const yy of [BOARD_TOP + 0.05, BOARD_BOTTOM - 0.05]) {
+                    batch.add(`via:${v.size}:${v.drill}`, makeRing, yy > BOARD_TOP ? m : mb, [v.x, yy, v.y]);
+                }
+                const r = v.drill / 2;
+                batch.add('barrel', () => UNIT_BARREL, m, [v.x, BOARD_BOTTOM + BOARD_T / 2, v.y], 0, [r, BOARD_T + 0.1, r]);
+            }
+            // IC がある基板だけ、足の High の見せ方の切り替えを出す
+            document.getElementById('pin-show-row').classList.toggle('hidden', pinGlows.length === 0);
+            // 1 ゲートの IC がある基板だけ、色分けの切り替えを出す
+            document.getElementById('gate-color-row').classList.toggle('hidden', gateBodies.length === 0);
+            applyGateColor();
+            batch.build();
+            mergeStatic(root);
+            batchPins(root);
+            return { root };
+        }
+
+        // 伝搬モードの配線（セルごとに色を変える）
+        function buildLineTracks(root, circuit, width) {
+            const group = new THREE.Group();
+            const links = [];
+            const batch = copperBatch(group);
+            circuit.elements.forEach((e, k) => {
+                if (e.type !== PacketSim.TYPE.LINE) return;
+                const m = copperSlot();
+                addTrackMeshes(batch, e.pts, width, trackY(e.layer), m);
+                links.push({ k, e, m });
+            });
+            batch.build();
+            root.add(group);
+            return { group, links };
+        }
+
+        // ---------------------------------------------------------------- ドットの通り道
+        // 各通り道: 折れ線 pts（from → to が電流の正の向き）と、電流を素子パケットの線形結合で表す係数 coef
+        function polyPath(pts, y, coef) {
+            const cum = [0];
+            for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y));
+            return { pts, cum, len: cum[cum.length - 1], y, coef, phase: 0 };
+        }
+        function pointOn(path, s) {
+            let i = 1;
+            while (i < path.cum.length - 1 && path.cum[i] < s) i++;
+            const a = path.pts[i - 1], b = path.pts[i];
+            const f = (s - path.cum[i - 1]) / Math.max(1e-9, path.cum[i] - path.cum[i - 1]);
+            return [a.x + f * (b.x - a.x), a.y + f * (b.y - a.y)];
+        }
+
+        // 伝搬モード: 配線素子 1 つ = 通り道 1 つ
+        function linePaths(circuit) {
+            const out = [];
+            circuit.elements.forEach((e, k) => {
+                if (e.type === PacketSim.TYPE.LINE) out.push(polyPath(e.pts, trackY(e.layer), [[k, 1]]));
+            });
+            return out;
+        }
+
+        // 集中定数モード: ネットの配線を木構造とみなし、根（電荷が溜まる場所）に向かって各区間を流れる電荷を、
+        // 素子パケットの線形結合として求める。区間の流れ = その先（子側）に出入りする素子パケットの合計
+        function lumpedPaths(pcb, circuit) {
+            const key = (x, y) => `${Math.round(x * 1000)},${Math.round(y * 1000)}`;
+            const fpByRef = Object.fromEntries(pcb.footprints.map(f => [f.ref, f]));
+            const paths = [];
+            for (const net of circuit.nodes.map(n => n.name)) {
+                const verts = new Map();
+                const vert = (x, y) => {
+                    const k = key(x, y);
+                    if (!verts.has(k)) verts.set(k, { x, y, edges: [], coef: new Map() });
+                    return verts.get(k);
+                };
+                for (const t of pcb.tracks.filter(t => t.net === net)) {
+                    const a = vert(t.x0, t.y0), b = vert(t.x1, t.y1);
+                    a.edges.push({ to: b, t }); b.edges.push({ to: a, t });
+                }
+                if (!verts.size) continue;
+                const padVert = (p) => verts.get(key(p.ax, p.ay));
+                circuit.elements.forEach((e, k) => {
+                    const fp = fpByRef[e.ref];
+                    if (!fp) return;
+                    for (const [node, sign] of [[e.from, -1], [e.to, +1]]) {
+                        if (circuit.nodes[node].name !== net) continue;
+                        const cand = fp.pads.filter(p => p.net === net && padVert(p) &&
+                            (e.type !== PacketSim.TYPE.NMOS || p.func === (sign < 0 ? 'D' : 'S')) &&
+                            (e.type !== PacketSim.TYPE.PIN || (sign < 0 && p.num === e.pin)));     // IC の端子: その番号のパッドから出入りする
+                        const v = cand.length ? padVert(cand[0]) : null;
+                        if (v) v.coef.set(k, (v.coef.get(k) ?? 0) + sign);
+                    }
+                });
+                const pads = pcb.footprints.flatMap(f => f.pads.map(p => ({ p, f }))).filter(({ p }) => p.net === net && padVert(p));
+                const pick = pads.find(({ f }) => circuit.nodes[circuit.nodeIndex[net]].fixed !== null && f.lib.includes('PinHeader'))
+                    ?? pads.find(({ p }) => p.func === 'G') ?? pads.find(({ p }) => p.func === 'D') ?? pads[0];
+                const rootV = pick ? padVert(pick.p) : verts.values().next().value;
+                const order = [rootV], parent = new Map([[rootV, null]]);
+                for (let i = 0; i < order.length; i++) {
+                    for (const { to, t } of order[i].edges) {
+                        if (parent.has(to)) continue;
+                        parent.set(to, { v: order[i], t });
+                        order.push(to);
+                    }
+                }
+                for (let i = order.length - 1; i > 0; i--) {
+                    const v = order[i], { v: up, t } = parent.get(v);
+                    const coef = [...v.coef.entries()].filter(([, c]) => c !== 0);
+                    for (const [e, c] of coef) up.coef.set(e, (up.coef.get(e) ?? 0) + c);
+                    paths.push(polyPath([{ x: v.x, y: v.y }, { x: up.x, y: up.y }], trackY(t.layer), coef));
+                }
+            }
+            return paths;
+        }
+
+        // ---------------------------------------------------------------- 準備
+        const ui = Object.fromEntries(['timecode', 'time-unit', 'tick-no', 'rate', 'play', 'reset', 'scale-steps', 'scale-slider', 'scale-kind', 'scale-text', 'scale-sub', 'tick', 'link-tick', 'link-row', 'lag-note', 'engine', 'load-error', 'outputs', 'board-status', 'switches', 'board-select', 'board-title', 'board-sub', 'board-note'].map(id => [id, document.getElementById(id)]));
+        function showError(msg) { ui['load-error'].textContent = msg; ui['load-error'].classList.remove('hidden'); }
+
+        if (!window.KICAD_PCB) {
+            showError(BOARD.make ? `基板データ（${BOARD.file}）がありません。${BOARD.make} で作ってください。`
+                : `基板データ（${BOARD.file}）がありません。python tools/gen_dff.py（74ls00 を付けると 74LS00 版）または tools/gen_pcb.py を実行してください。`);
+            throw new Error('no board data');
+        }
+        const pcb = KicadPcb.readPcb(window.KICAD_PCB);
+        // 回路に載せる前の手直し（BOARD.prepare）。simPcb = 計算に使う基板（モデルのある部品だけ。絵は pcb のまま全部の部品を描く）
+        const PREPARE = {
+            // 8088 のボード: 代わりにする部品は sim/board8088.js。足した電源の足（位置が無い）は、いちばん近い +5V のパッドの所に置く。ROM に確認用のプログラム、CF カードに中身を入れる
+            i8088: async (pcb) => {
+                const { fps, subst, dropped } = Board8088.prepare(pcb.footprints);
+                const vdd = pcb.footprints.flatMap(f => f.pads).filter(p => p.net === '/VDD');
+                for (const fp of fps) {
+                    const at = fp.pads.find(p => p.ax !== undefined);
+                    for (const p of fp.pads) if (p.ax === undefined) { const same = pcb.footprints.flatMap(f => f.pads).filter(q => q.net === p.net && q.ax !== undefined); const n = (same.length ? same : vdd).reduce((b, q) => (Math.hypot(q.ax - at.ax, q.ay - at.ay) < Math.hypot(b.ax - at.ax, b.ay - at.ay) ? q : b)); p.ax = n.ax; p.ay = n.ay; }
+                }
+                if (BOARD.data) {
+                    // 外から持ってきた ROM と CF カードの中身（gzip + base64）を載せる
+                    const d = window[BOARD.dataVar];
+                    if (!d) { showError(`基板に載せる中身（${BOARD.data}）がありません。${BOARD.dataMake} で作ってください。`); throw new Error('no board contents'); }
+                    PacketSim.IC_MODELS['28C256'].lut = Board8088.romOf(await SimDev.inflate(d.rom));
+                    Board8088.loadCard(await SimDev.inflate(d.cf));
+                    return { pcb: { ...pcb, footprints: fps }, info: { subst, dropped } };
+                }
+                const prog = Board8088.program();
+                PacketSim.IC_MODELS['28C256'].lut = prog.rom;
+                PacketSim.IC_MODELS.CFCARD.image = SimDev.cfImage(Board8088.cardImage());
+                return { pcb: { ...pcb, footprints: fps }, info: { subst, dropped, want: prog.want, stop: prog.stop } };
+            },
+        };
+        const prepared = BOARD.prepare ? await PREPARE[BOARD.prepare](pcb) : { pcb, info: null };
+        const simPcb = prepared.pcb;
+        const board = buildBoard(pcb, simPcb);
+        ui['board-title'].textContent = BOARD.title; ui['board-sub'].textContent = BOARD.sub; ui['board-note'].textContent = BOARD.note;
+        document.title = `CircuitSim · ${BOARD.title}`;
+        ui['board-select'].innerHTML = Object.entries(BOARDS).map(([k, b]) => `<option value='${k}'>${b.title}</option>`).join('');
+        ui['board-select'].value = BOARD_KEY;
+        ui['board-select'].onchange = (e) => { sessionStorage.setItem('circuitsim.board', e.target.value); if (location.search) location.search = ''; else location.reload(); };
+        const trackWidth = pcb.tracks[0]?.w ?? 0.5;
+        VIEW_HEIGHT = 130 * Math.max(1, (pcb.board.x1 - pcb.board.x0) / 100 * 0.8, (pcb.board.y1 - pcb.board.y0) / 100);
+        resize();
+
+        // 回路（配線 = 接点から接点までを 1 本の遅延線にしたもの）と表示
+        const TYPE = PacketSim.TYPE;
+        if (BOARD.data && !BOARD.prepare) {
+            // 基板に載せる中身（ROM のプログラムと SD カード）: JS のファイルに gzip + base64 で持っているものを、元に戻す
+            const d = window[BOARD.dataVar];
+            if (!d) { showError(`基板に載せる中身（${BOARD.data}）がありません。python tools/gen_tizix_data.py <boot.rom> <sdcard.img> を実行してください。`); throw new Error('no board contents'); }
+            PacketSim.Z80_PROGRAMS[BOARD.rom] = await SimDev.inflate(d.rom);
+            if (d.sd) PacketSim.IC_MODELS.SDCARD.image = SimDev.sdImage(await SimDev.inflate(d.sd));
+        }
+        if (BOARD.rom) PacketSim.IC_MODELS['28C256'].lut = PacketSim.romImage(PacketSim.Z80_PROGRAMS[BOARD.rom]);       // 基板ごとの ROM のプログラム
+        const circuit = PacketSim.buildLineCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.001, chains: true, vthMismatch: BOARD.vthMismatch, groundPlane: BOARD.groundPlane, supplyR: BOARD.supplyR });
+        const paths = linePaths(circuit);
+        const tracks = buildLineTracks(board.root, circuit, trackWidth);
+        // 粗い刻み（1 ns を超える）用の回路: 集中定数（1 ネット = 1 ノード、配線の遅延なし）。どんな刻みでも安定に解ける
+        // スイッチは 100 Ω にする: 刻みが µs 単位になると「刻み × 通しやすさ」が容量の 1000 万倍を超え、単精度では解けなくなる（1 Ω で NaN になった）
+        const lumped = PacketSim.buildCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.1, vthMismatch: BOARD.vthMismatch });
+        const lumpedPathList = lumpedPaths(simPcb, lumped);
+        const netOf = circuit.nodes.map(n => lumped.nodeIndex[n.net]);          // 伝搬の回路の接点 → 集中定数のノード
+        // 素子の番号 → エンジンの部品の番号 / 配線の番号（flattenWave と同じ順）
+        const partIndex = new Map(), wireIndex = new Map();
+        circuit.elements.forEach((e, k) => { if (e.type === TYPE.LINE) wireIndex.set(k, wireIndex.size); else partIndex.set(k, partIndex.size); });
+        // 出力の電圧の欄（BOARD.outputs のネットごと。既定は Q と QN）
+        const outputs = (BOARD.outputs ?? ['Q', 'QN']).map((name) => {
+            const box = document.createElement('div');
+            // 3 つ以上並ぶときは、名前の下に電圧を置く（横に並べると電圧が折り返す）
+            const many = (BOARD.outputs ?? []).length >= 3;
+            box.className = `flex ${many ? 'flex-col items-center gap-1' : 'items-center justify-between gap-1'} rounded-lg bg-white px-2 py-2 ring-1 ring-slate-900/5`;
+            box.innerHTML = `<span class='font-mono text-xs font-medium text-slate-500'>${name}</span><span id='${name.toLowerCase()}-state' class='rounded-full px-2 py-0.5 text-[11px] font-semibold'>—</span>`;
+            ui.outputs.append(box);
+            return { name, el: box.lastChild, node: circuit.probeNet(name) };
+        });
+        ui.outputs.classList.toggle('grid-cols-3', outputs.length >= 3);
+        ui.outputs.classList.toggle('grid-cols-2', outputs.length < 3);
+
+        // ドット（通り道ごとに等間隔に並べ、電流に応じて流す）
+        // 実時間の塗りつぶしでは間隔を 4 分の 1 にするので、その数まで持つ
+        const dotCapacity = Math.max(...[paths, lumpedPathList].map(l => l.reduce((n, p) => n + Math.ceil(4 * p.len / SETTINGS.dot.spacingMm) + 1, 0)));
+        const dots = new THREE.InstancedMesh(
+            new THREE.SphereGeometry(SETTINGS.dot.radiusMm, 8, 5),      // 数が多いので、粗い球にする（実時間の塗りつぶしでは数十万個になる）
+            new THREE.MeshBasicMaterial({ color: tw('yellow-300') }), dotCapacity);
+        dots.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        dots.frustumCulled = false;
+        board.root.add(dots);
+
+        // ---------------------------------------------------------------- 常時計算
+        let device = null, adapterName = '';
+        let eng = null;                      // 今のエンジン（createWave）
+        let engineGen = 0;
+        let latest = null;                   // 最後に届いたバッチ { out, spanNs }
+        let busy = false;                    // バッチを GPU に投げて、結果を待っている
+        let busySince = 0;
+        let playing = true;
+        let simNs = 0, owed = 0, owedNs = 0, maxTicks = 16, flight = 0, busyAcc = 0;
+        const batchLog = [];          // 直近のバッチの [刻み数, 時間 ms]
+        // 次に投げる刻み数の上限。直線 時間 = a + b × 刻み数 の傾き b（1 刻みの時間）から、b × 刻み数 が持ち時間に収まる数にする。
+        // 刻み数がそろっていて傾きが出ないとき、傾きが 0 以下のとき（待ち時間のばらつきに埋もれている）は、倍にして探る。1 回の変化は半分〜倍まで
+        function nextBatchTicks(cur, log, budgetMs = SIM.batchMs) {
+            const k = log.length, mn = log.reduce((t, [n]) => t + n, 0) / k, mm = log.reduce((t, [, ms]) => t + ms, 0) / k;
+            const vn = log.reduce((t, [n]) => t + (n - mn) ** 2, 0) / k;
+            if (k < 4 || vn < (mn * 0.2) ** 2) return cur * 2;
+            const b = log.reduce((t, [n, ms]) => t + (n - mn) * (ms - mm), 0) / k / vn;
+            if (!(b > 0)) return cur * 2;
+            return Math.round(Math.min(cur * 2, Math.max(cur * 0.5, budgetMs / b)));
+        }
+        const held = new Set();              // 押しているスイッチ（参照名）
+        // 短い押し（クリック）を取りこぼさないための数え: launches = 投げたバッチの数。押してから 1 回もバッチを投げないうちに離したスイッチは、
+        // 次のバッチを投げるまで押したままにしておく（遅い基板では 1 回のバッチが 0.1 秒を超えるので、クリックがバッチの合間に収まってしまう）
+        let launches = 0;
+        const lateRelease = [];              // 離すのを待っているスイッチ（投げたあとに呼ぶ関数）
+        const noteLaunch = () => { launches++; for (const f of lateRelease.splice(0)) f(); };
+        const stat = { ticks: 0, ms: 0, ns: 0, gap: 0, shortN: 0, warm: 2, since: performance.now(), text: '' };
+        // 速さの集計をやり直す。warm = 判定を見送る区間の数（作り直した直後や、ウインドウに戻った直後は当てにならない）
+        const resetStat = (warm) => { stat.ticks = 0; stat.ms = 0; stat.ns = 0; stat.gap = 0; stat.since = performance.now(); if (warm !== undefined) { stat.warm = warm; stat.shortN = 0; } };
+
+        const applyInputs = () => eng?.setAllInputs((i) => held.has(circuit.switches[i]));
+        // 調査用: ?once=0 / ?once=1 で「式の評価を 1 刻みに 1 回」を切り替える（指定がなければエンジンの既定）
+        const WAVE_OPT = {};
+        { const o = new URLSearchParams(location.search).get('once'); if (o !== null) WAVE_OPT.once = o === '1'; }
+        const WAVE_MAX_NS = BOARD.waveMaxNs ?? 1;   // 配線を遅延線で解く刻みの上限（基板ごと。既定 1 ns）
+        const isCoarse = () => SIM.tickNs > WAVE_MAX_NS;      // それを超える刻みは集中定数で解く
+        let switching = false;      // エンジンを作り直している間は、新しいバッチを投げない
+        let pending = null;         // 投げたバッチの約束（作り直す前に、これが返るのを待つ）
+        let carryIc = null;         // 引き継ぐ IC の状態（Z80 のレジスタ、RAM、ラッチなど）
+        // 計算の方式: 'proc' = 手続き（バスサイクル）単位で進める版（sim/proc.js。使えない回路では刻みの版になる）、'tick' = 電圧を毎刻み解く版
+        // ?engine=tick / ?engine=proc で指定できる（確認用）。?half=20 のようにすると、手続きの版の時計の半周期 [ns] を変えられる（障害の表示の確認用）
+        const QUERY = new URLSearchParams(location.search);
+        // 方式はスケールの段で決まる: 1 ms/秒 より速い段は高速版（手続き単位）、1 µs/秒 より遅い段は精密版（刻み）。?engine= があればそれに固定（確認用）
+        const procCapable = !!lumped.ics?.some(ic => ic.kind === 5 || ic.kind === 11);          // 高速版が使えるのは CPU（Z80 か 8088）のある基板だけ
+        const hasI88 = !!lumped.ics?.some(ic => ic.kind === 11);              // 8088 の基板は、まだ段をまたいで状態を引き継げない（切り替えると電源投入からやり直す）
+        const kindFor = (x) => QUERY.get('engine') ?? (procCapable && x > -4.5 ? 'proc' : 'tick');
+        let engineKind = 'tick';
+        let handNote = '';          // 段を切り替えたときの引き継ぎの結果（確認用）
+        const z80Ext = () => { const i = lumped.ics?.findIndex(ic => ic.kind === 5) ?? -1; return i < 0 ? null : i; };
+        const PROC_OPT = { ...(QUERY.has('half') ? { halfNs: +QUERY.get('half') } : {}), names: lumped.nodes.map(n => n.name), icNames: lumped.ics.map(ic => `${ic.ref}（${ic.model}）`) };
+        let procNote = '';          // 手続きの版が使えなかった理由
+        async function startEngine() {
+            const gen = ++engineGen;
+            const fresh = latest === null;                      // 電源投入からやり直す（リセットのボタン）。待っている間に届く結果は使わない
+            switching = true;
+            // 電圧と IC の状態を同じ時点でそろえて引き継ぐ: 飛んでいるバッチが返るのを待ってから、IC の状態を読む
+            if (eng && busy && pending) await pending;
+            if (gen !== engineGen) return;                      // 待っている間に、さらに刻みが変わった（後の呼び出しが続きをやる）
+            if (fresh) latest = null;
+            const old = eng;
+            let last = latest && latest.v.every(Number.isFinite) ? latest : null;   // 壊れた状態（NaN）は引き継がず、電源投入からやり直す
+            let procInit = null, fromProc = false;
+            if (!last) carryIc = null;
+            else if (old && !old.dead && old.kind === 'proc' && engineKind !== 'proc') {
+                // 高速版 → 精密版: 命令の区切りの状態（レジスタ、PC、RAM、ラッチ）と、そのときの配線の電圧を渡す
+                const h = hasI88 ? null : await old.handoff().catch(() => null);
+                if (gen !== engineGen) return;
+                if (hasI88) handNote = '高速版 → 精密版: 8088 の基板は状態を引き継げないので、電源投入からやり直し';
+                if (h) {
+                    const v = new Float32Array(circuit.nodes.length);
+                    netOf.forEach((n, k) => { v[k] = n === undefined ? 0 : h.vNode[n]; });
+                    last = { v, partAcc: null, wireI: null, spanNs: 1, advNs: 0, coarse: true };
+                    carryIc = h.ic; fromProc = true;
+                    simNs += h.tNs - old.tNs;                     // 高速版は命令の区切りまで少し先へ進んでいる
+                    handNote = `高速版 → 精密版: PC = ${h.ic[old.model.M.z.X + 8].toString(16).padStart(4, '0')}h`;
+                } else { last = null; carryIc = null; }
+            }
+            else if (old && !old.dead && old.kind !== 'proc' && engineKind === 'proc' && hasI88) {
+                handNote = '精密版 → 高速版: 8088 の基板は状態を引き継げないので、電源投入からやり直し';
+                last = null; carryIc = null;
+            }
+            else if (old && !old.dead && old.kind !== 'proc' && engineKind === 'proc') {
+                // 精密版 → 高速版: Z80 が次の命令を読み始めるまで精密版を進めてから、状態を渡す
+                const zi = z80Ext(), X = zi === null ? -1 : old.icExt[zi].off;
+                const atEdge = (st) => st && (st[X + 11] === 6 || (st[X + 11] === 0 && st[X + 12] === 0));
+                let st = await old.readIcState().catch(() => null);
+                const stepN = Math.max(1, Math.min(old.batchCap ?? 4096, Math.floor(20 / old.dt)));       // 20 ns ずつ（半周期より短く）
+                let tries = 0;
+                for (; st && X >= 0 && !atEdge(st) && tries < 2000; tries++) {
+                    const out = await old.runBatch(stepN);
+                    if (gen !== engineGen) return;
+                    latest = normalize(old, out, out.ticks * old.dt); simNs += latest.advNs;
+                    st = await old.readIcState().catch(() => null);
+                }
+                if (gen !== engineGen) return;
+                if (atEdge(st)) st = await old.readIcState(true).catch(() => null);      // 渡すのは全部の状態（SD カードの中身まで）
+                if (atEdge(st)) { procInit = { ic: st }; handNote = `精密版 → 高速版: PC = ${(st[X + 11] === 6 ? st[X + 8] : st[X + 23]).toString(16).padStart(4, '0')}h（${tries} 回進めて区切りへ）`; }
+                else handNote = '精密版 → 高速版: 命令の区切りに届かなかったので、電源投入からやり直し';
+                carryIc = null;
+            }
+            else if (old && !old.dead && old.kind !== 'proc') { const st = await old.readIcState(true).catch(() => null); if (gen !== engineGen) return; carryIc = st; }
+            else carryIc = null;
+            eng = null;
+            if (old) { const d = fifoOf(old); if (d?.pend.length) term.pend.unshift(...d.pend.splice(0)); }       // まだ受信へ入れていないキー入力を持ち越す
+            if (old) { if (busy) old.dead = true; else old.destroy(); }
+            const coarse = isCoarse();
+            let e = null;
+            if (engineKind === 'proc') {
+                ui.engine.textContent = '高速版を準備しています（回路を変えた最初の 1 回は、シェーダーの組み立てに 10〜20 秒かかります。2 回目からは使い回されます）';
+                try { e = await SimEngine.createProc(device, SimEngine.flatten(lumped), { ...PROC_OPT, init: procInit }); procNote = ''; }
+                catch (err) { procNote = err.message.replace(/^createProc: ?/, ''); e = null; }
+            }
+            if (e) { /* 高速版: procInit があれば、その状態から続ける。無ければ電源投入から */ }
+            else if (coarse) {
+                // 伝搬 → 集中定数: ネットごとに、接点の電圧の平均を引き継ぐ
+                let initV;
+                if (last) {
+                    initV = new Float32Array(lumped.nodes.length); const cnt = new Float32Array(lumped.nodes.length);
+                    netOf.forEach((n, k) => { if (n !== undefined) { initV[n] += last.v[k]; cnt[n]++; } });
+                    initV.forEach((_, n) => { if (cnt[n]) initV[n] /= cnt[n]; });
+                }
+                // 小さな回路は 1 つのワークグループの中で刻みを回す版（fused、結果は同じで 3.5 倍速い）
+                // 修正量の上限は 5 V、反復は 100 回まで（既定の 0.5 V / 30 回では、粗い刻みでスイッチを押したとき収束せず NaN になった）
+                e = await SimEngine.create(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: 5, maxIt: 100, K: 16, fused: 'auto' });
+            } else {
+                // 計算の途中で刻みが変わったときは、電圧と配線の電流を引き継いで続きから始める
+                const keep = last ? { initV: last.v, initQ: last.wireI, t0Ns: simNs } : {};
+                e = await SimEngine.createWave(device, SimEngine.flattenWave(circuit, SIM.tickNs), { dt: SIM.tickNs, batchCap: 4096, wireCharge: true, initIc: carryIc, ...WAVE_OPT, ...keep });
+            }
+            if (gen !== engineGen) { e.destroy(); return; }     // 作っている間に、さらに刻みが変わった
+            switching = false;
+            if (e.kind !== 'proc') e.coarse = coarse;
+            eng = e; owed = 0; owedNs = 0; maxTicks = 16; batchLog.length = 0;
+            if (!last || (e.kind === 'proc' && !procInit)) simNs = 0;
+            latest = e.kind === 'proc' ? (procInit ? latest : null) : (fromProc ? { ...last, partAcc: new Float32Array(e.EP ?? 0) } : last);   // 次のバッチが届くまで、前の結果を表示し続ける
+            ui.tick.disabled = e.kind === 'proc';
+            showKind();
+            resetStat(2);
+            applyInputs();
+        }
+        // バッチの結果を、表示用の形にそろえる: v = 伝搬の回路の接点ごとの電圧、partAcc = 部品を通った電荷、wireI = 配線の端の電流 [mA]
+        function normalize(e, out, advNs) {
+            const spanNs = out.ticks * e.dt;                                 // spanNs = 解いた時間（電流の平均用）、advNs = 進める時刻
+            if (!e.coarse) return { v: out.v, partAcc: out.partAcc, wireI: out.wireQ.map(q => q / spanNs), spanNs, advNs, coarse: false };
+            const v = new Float32Array(circuit.nodes.length);
+            netOf.forEach((n, k) => { v[k] = n === undefined ? 0 : e.voltage(out, n); });
+            return { v, partAcc: out.partAcc, wireI: null, spanNs, advNs, coarse: true };
+        }
+        // 手続きの版のバッチを投げる: 進めたい時間（owedNs）をそのまま渡す（刻みは無い）。1 回に進める時間は、計算が持ち時間に収まるように増減する。
+        // 結果が返ったとき、まだ半コマぶん以上残っていれば、次のコマを待たずにすぐ次を投げる（コマの境目を待つと、その分だけ GPU が休んで、実時間に届かなくなる）
+        function kickProc() {
+            const e = eng;
+            if (!e || e.kind !== 'proc' || !playing || switching || busy || owedNs <= 0) return;
+            e.capNs ??= 2e5;
+            const adv = Math.min(owedNs, e.capNs);
+            owedNs -= adv;
+            busy = true; busyAcc = 0;
+            const my = ++flight;
+            pending = e.advance(adv).then((out) => {
+                if (my === flight) busy = false;
+                if (e.dead) { e.destroy(); return; }
+                if (e !== eng) return;
+                const v = new Float32Array(circuit.nodes.length);
+                netOf.forEach((n, k) => { v[k] = n === undefined ? 0 : out.vNode[n]; });
+                latest = { v, partAcc: out.partAcc, wireI: null, spanNs: adv, advNs: adv, coarse: true, proc: true };
+                simNs += adv;
+                stat.ticks += out.ticks; stat.ms += out.ms; stat.ns += adv; stat.batches = (stat.batches ?? 0) + 1;
+                // 1 回に進める量の上限を、かかった時間で調節する。かかった時間のうち、進めた量によらない分（GPU の返事を待つ時間。描画の重い基板では 30 ms ほどある）は除いて見る:
+                // これを計算の時間に数えると、「遅いから減らす」を繰り返して、1 回に 1 µs しか進めなくなる
+                // その分は、これまでの最小で見る。ただし 1 回ごとに 1 % ずつ上げておく: 途中から返事が遅くなったとき（描画が重くなった、ほかのアプリが GPU を使い始めた）に、古い最小に縛られて減らし続けないように
+                e.baseMs = Math.min((e.baseMs ?? Infinity) * 1.01, out.ms);
+                const work = out.ms - e.baseMs;
+                if (work > SIM.batchMs * 1.3) e.capNs = Math.max(1e3, adv * SIM.batchMs / work);
+                else if (adv >= 0.9 * e.capNs) e.capNs *= 2;
+                if (out.fight) e.fight = out.fight;
+                if (out.fault) onFault(out.fault);
+                else if (my === flight && owedNs >= 0.008 * SIM.nsPerSec) kickProc();
+            }).catch((err) => { if (my === flight) busy = false; if (!recovering) recover(`計算に失敗しました（${err.message}）`); });
+            noteLaunch();
+        }
+        // 1 コマごとに呼ぶ。前のバッチが返っていれば、再生速度ぶんの刻みを次のバッチとして投げる
+        function pump(dtSec) {
+            if (!eng || !playing || switching) return;
+            const e = eng, free = SIM.nsPerSec === Infinity;
+            let n, advNs;
+            if (e.kind === 'proc') {
+                owedNs = Math.min(owedNs + dtSec * SIM.nsPerSec, 0.25 * SIM.nsPerSec);
+                kickProc();
+                return;
+            }
+            if (e.coarse) {
+                // 集中定数: 時刻はスケールどおりに進める。回路は、その時間のうち解けるだけ（1 回のバッチの上限まで）解き、
+                // 残りは「変化なし」として飛ばす。こうすると、計算が遅いときも回路は毎コマ必ず進み、操作に反応する
+                owedNs = free ? maxTicks * e.dt : Math.min(owedNs + dtSec * SIM.nsPerSec, 0.25 * SIM.nsPerSec);
+                if (busy || owedNs < e.dt) return;
+                n = Math.min(maxTicks, Math.floor(owedNs / e.dt));
+                advNs = (n < maxTicks || BOARD.noSkip) ? n * e.dt : owedNs;      // noSkip = クロックで動き続ける基板。飛ばすとクロックが抜けるので、解いた分だけ進める
+                owedNs -= advNs;
+            } else {
+                owed = Math.min(owed + (free ? maxTicks : dtSec * SIM.nsPerSec / e.dt), maxTicks);     // 計算が追いつかないぶんは捨てる（溜め込まない）
+                if (busy) return;
+                n = Math.floor(owed);
+                if (n < 1) return;
+                owed -= n;
+            }
+            busy = true; busyAcc = 0;
+            const my = ++flight;
+            pending = e.runBatch(n).then((out) => {
+                if (my === flight) busy = false;                // つなぎ直しのあとに届いた古いバッチは、今の計算の印を倒さない
+                if (e.dead) { e.destroy(); return; }
+                if (e !== eng) return;
+                latest = normalize(e, out, advNs ?? out.ticks * e.dt);
+                simNs += latest.advNs;
+                stat.ticks += out.ticks; stat.ms += out.ms; stat.ns += latest.advNs;
+                // 1 回に投げる刻み数の上限を合わせる。バッチの時間 = 決まった待ち時間（結果の読み戻しなど）+ 刻み数 × 1 刻みの時間。
+                // 待ち時間は刻み数によらないので、持ち時間に収めるのは「1 刻みの時間 × 刻み数」のほう。
+                // （バッチの時間全体を持ち時間に収めようとすると、待ち時間が持ち時間より長い環境で上限が 1 刻みまで縮み、1 秒に数十刻みしか解けなくなる）
+                // 待ち時間は 1 回ごとに 20〜40 ms ほどばらつくので、1 刻みの時間は直近のバッチの（刻み数, 時間）の傾きで見積もる
+                batchLog.push([out.ticks, out.ms]);
+                if (batchLog.length > 24) batchLog.shift();
+                // クロックの基板で計算が追いついていないときは、持ち時間を 100 ms まで広げる。1 回のバッチには刻み数によらない待ち（約 20 ms）があるので、
+                // 12 ms ぶんずつ投げると待ちのほうが長くなる（8088 のボードで、進みが 2 倍以上変わる）。表示の更新は 1 秒に 8 回ほどになる
+                const lagging = e.coarse && BOARD.noSkip && owedNs >= maxTicks * e.dt;
+                maxTicks = Math.max(1, Math.min(e.batchCap, nextBatchTicks(maxTicks, batchLog, lagging ? 100 : SIM.batchMs)));
+                // クロックの基板で、進めたい時間がまだ 1 バッチぶん以上残っている（計算が追いついていない）ときは、次のコマを待たずにすぐ次を投げる
+                // （コマの境目を待つと、その分だけ GPU が休む。高速版の kickProc と同じ考え方）
+                if (my === flight && lagging) pump(0);
+            }).catch((err) => { if (my === flight) busy = false; if (!recovering) recover(`計算に失敗しました（${err.message}）`); });
+            noteLaunch();
+        }
+        const fmtHz = (hz) => hz >= 1e6 ? `${(hz / 1e6).toFixed(2)} MHz` : hz >= 1e3 ? `${(hz / 1e3).toFixed(1)} kHz` : `${hz.toFixed(0)} Hz`;
+        const fmtSpan = (ns) => ns >= 1e9 ? `${(ns / 1e9).toFixed(2)} 秒` : ns >= 1e6 ? `${(ns / 1e6).toFixed(2)} ms` : ns >= 1e3 ? `${(ns / 1e3).toFixed(2)} µs` : ns >= 1 ? `${ns.toFixed(1)} ns` : `${(ns * 1000).toFixed(0)} ps`;
+        function updateStat(now) {
+            const sec = (now - stat.since) / 1000;
+            if (sec < 0.5) return;
+            const hz = stat.ticks / sec;                                   // 計算の周波数 = 1 秒に進めた刻みの数
+            const got = stat.ns / sec;                                     // 実際に 1 秒で進んだ回路内の時間 [ns]
+            const short = SIM.nsPerSec !== Infinity && got < SIM.nsPerSec * 0.9;    // 指定のスケールに計算が追いついていない
+            const stalled = stat.gap > 0.1;                                // 描画が止まっていた区間（ウインドウの移動、裏に回ったとき）は判定に使わない
+            if (eng?.kind === 'proc') {
+                // 手続きの版: 1 秒に進めたクロックの数と、取り込みの余裕（読み込み時に求めた、データが決まってから取り込むまでの時間）を出す
+                ui.rate.textContent = `クロック ${fmtHz(hz / 2)}/秒 · ${fmtSpan(got)}/秒` + (got > 0 ? ` = 10^${Math.log10(got / 1e9).toFixed(1)}` : '') + (short ? '（計算の上限）' : '');
+                ui.rate.className = short ? 'text-amber-600' : '';
+                const slack = eng.report.cycles.filter(c => c.slackNs !== null).map(c => `${c.name.replace(/（.*/, '')} ${c.slackNs.toFixed(0)} ns`).join('、');
+                const power = stat.ms > 0 ? stat.ns / 1e6 / stat.ms : 0;      // 計算に使った時間だけで見た速さ（実時間の何倍か）
+                ui.engine.textContent = `WebGPU（${adapterName}）· 手続き単位（バスサイクル）· 時計 ${fmtHz(1e9 / (2 * eng.halfNs))} · 取り込みの余裕: ${slack}`
+                    + (power > 0.05 ? ` · 計算だけなら実時間の ${power.toFixed(1)} 倍` : '') + ` · 回路内の時間 ${fmtSpan(got)}/秒`
+                    // 出力のぶつかり（誰も取り込んでいないので止めない）: 回数と、最後の 1 回の場所
+                    + (eng.fight ? ` · 注意: 線の上で出力がぶつかった ${eng.fight.count} 回（最後は ${eng.fight.cycle} ${eng.fight.addr.toString(16).toUpperCase()}h。${eng.fight.nets.slice(0, 1).map(x => `${x.net}: ${x.drivers.join(' と ')}、${x.fromNs}〜${x.toNs} ns`).join('')}${eng.fight.nets.length > 1 ? ` ほか ${eng.fight.nets.length - 1} 本` : ''}）` : '');
+                if (stat.warm > 0) stat.warm--;
+                stat.batches = 0;
+                resetStat();
+                return;
+            }
+            ui.rate.textContent = `${fmtHz(hz)} · ${fmtSpan(got)}/秒` + (got > 0 ? ` = 10^${Math.log10(got / 1e9).toFixed(1)}` : '') + (short ? '（計算の上限）' : '');
+            ui.rate.className = short ? 'text-amber-600' : '';
+            // 伝搬の計算がスケールに追いつかないとき: 連動を外し（エフェクトで知らせる）、追いつくところまで刻みを粗くする。速さを優先する。
+            // 2 区間（約 1 秒）続けて遅れたときだけ動く。集中定数になったあとは、時刻をスケールどおりに進めるので、これ以上は粗くしない
+            if (stat.warm > 0) stat.warm--;
+            // クロックの基板（noSkip）は時間を飛ばさないので、集中定数になったあとも solveMaxNs までは粗くする
+            else if (short && !stalled && eng && (!eng.coarse || (BOARD.noSkip && SIM.tickNs < SIM.solveMaxNs)) && playing && hz > 0) {
+                if (++stat.shortN >= 2) {
+                    stat.shortN = 0;
+                    // 要る刻み = 1 秒に進めたい回路内の時間 ÷ 1 秒に計算できる刻みの数。計算できる数は、バッチの所要時間から出す
+                    // （遅れているときはバッチが上限いっぱいなので、この値が実力になる）。余裕を 25 % 見る。上限は solveMaxNs
+                    const capHz = stat.ms > 0 ? stat.ticks / (stat.ms / 1000) * 0.75 : hz;
+                    const tickNs = Math.min(SIM.solveMaxNs, niceTick(SIM.nsPerSec / capHz, true));
+                    if (tickNs > SIM.tickNs) {
+                        setTick(tickNs);
+                        flashLag(`計算が追いつかないので、刻みを ${fmtSpan(tickNs)} に粗くしました` + (tickNs > WAVE_MAX_NS ? '（集中定数: 配線の遅延と反射は出ません）' : ''));
+                    }
+                }
+            } else stat.shortN = 0;
+            if (eng) ui.engine.textContent = (procNote && engineKind === 'proc' ? `手続き単位は使えません（${procNote}）· ` : '') + `WebGPU（${adapterName}）· ${eng.coarse ? `集中定数 ノード ${eng.N}` : `接点 ${eng.N} / 配線 ${eng.W}`} / 部品 ${eng.EP} · 刻み ${fmtSpan(eng.dt)}${eng.coarse && hz > 0 && got > hz * eng.dt * 1.01 ? `（解いたのは ${fmtSpan(hz * eng.dt)}/秒。残りは変化なしとして飛ばす）` : ''}`
+                + ` · 計算 ${fmtHz(hz)} · 回路内の時間 ${fmtSpan(got)}/秒`;
+            resetStat();
+        }
+
+        // 連動が強制で外れたことを知らせるエフェクト（チェックの行と刻みの欄を琥珀色に光らせ、理由を数秒出す）
+        let lagTimer = 0;
+        function flashLag(msg) {
+            const hot = ['bg-amber-200', 'ring-2', 'ring-amber-400', 'animate-pulse'];
+            ui['link-row'].classList.add(...hot); ui.tick.classList.add(...hot);
+            ui['lag-note'].textContent = msg; ui['lag-note'].classList.remove('hidden');
+            clearTimeout(lagTimer);
+            lagTimer = setTimeout(() => { ui['link-row'].classList.remove(...hot); ui.tick.classList.remove(...hot); ui['lag-note'].classList.add('hidden'); }, 4000);
+        }
+        // 刻みはきりのよい値（1・2・5 × 10 の何乗か）にそろえる。up = true なら切り上げ、false なら切り下げ
+        function niceTick(ns, up) {
+            const k = Math.floor(Math.log10(ns) + 1e-9), m = ns / 10 ** k;
+            const pick = up ? [1, 2, 5, 10].find(v => v >= m - 1e-9) : [10, 5, 2, 1].find(v => v <= m + 1e-9);
+            return +(pick * 10 ** k).toPrecision(1);
+        }
+        function setOptions(sel, options, value) {
+            sel.innerHTML = options.map(([v, l]) => `<option value='${v}'>${l}</option>`).join('');
+            sel.value = String(value);
+        }
+
+        // ---------------------------------------------------------------- 表示の更新
+        // 配線の色 = 電圧。表（F.Cu）と裏（B.Cu）で色の組を変える: 表は Low 紫・High 緑、裏は Low 青・High ピンク
+        const FRONT_LOW = tw('violet-300'), FRONT_HIGH = tw('green-300');
+        const LOW_COLOR = tw('sky-300'), HIGH_COLOR = tw('rose-300');
+        const BADGE_BASE = 'whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset font-mono';
+        const BADGE = {
+            high: `${BADGE_BASE} bg-rose-50 text-rose-500 ring-rose-200`,
+            low:  `${BADGE_BASE} bg-sky-50 text-sky-500 ring-sky-200`,
+        };
+        const vdd = PacketSim.DEFAULTS.vdd;
+        const mtx = new THREE.Matrix4();
+        const paint = (m, v, front = false) => m.color.copy(front ? FRONT_LOW : LOW_COLOR).lerp(front ? FRONT_HIGH : HIGH_COLOR, Math.min(1, Math.max(0, v / vdd)));
+
+        // ---------------------------------------------------------------- カーソルを乗せた銅箔の電圧
+        // カーソルから視線を伸ばし、表の銅箔の面 → 裏の銅箔の面の順に、当たったランド・ビア・配線を探す（基板の座標で距離を比べる）。
+        // 電圧は、描画で塗った値（.v）をそのまま出す。部品の本体は半透明なので、下の配線にも当たる
+        // ---- コンソール（右下）。FIFO（FT245RL）のある基板で出す。USB の向こうにつながった端末の役をする:
+        //   回路が送ったバイトを画面に出し、ここで打ったキーを回路の受信へ入れる。画面は 80 × 24 文字で、端末の制御文字のうちよく使うもの（改行、後退、画面や行を消す、カーソルを動かす）だけ分かる
+        const fifoIc = lumped.ics?.findIndex(ic => ic.kind === PacketSim.IC_KIND.FIFO) ?? -1;
+        // エンジンの FIFO の、JS の側の持ち物（高速版は自分で持っている。精密版は、状態を読んだ時にここで面倒を見る）
+        const fifoOf = (e) => (fifoIc < 0 || !e ? null : e.kind === 'proc' ? e.fifos[0] : (e.pageFifo ??= SimDev.ftNew(e.icExt[fifoIc].off, 'FT245RL')));
+        const term = { el: null, pre: null, pend: [], rows: 24, cols: 80, grid: [], r: 0, c: 0, esc: null, dirty: true, total: 0, text: '', hist: [], back: 0 };
+        term.blank = () => new Array(term.cols).fill(' ');
+        term.clear = () => { term.grid = Array.from({ length: term.rows }, term.blank); term.r = 0; term.c = 0; };
+        term.clear();
+        // 上へ流れて消えた行は hist に残す（2,000 行まで）。back = 何行さかのぼって見ているか（0 = 今の画面）
+        term.up = () => { term.hist.push(term.grid.shift()); if (term.hist.length > 2000) term.hist.shift(); else if (term.back) term.back++; term.grid.push(term.blank()); };
+        term.scroll = (d) => { const b = Math.max(0, Math.min(term.hist.length, term.back + d)); if (b !== term.back) { term.back = b; term.dirty = true; } };
+        term.wipe = () => { term.clear(); term.hist = []; term.back = 0; term.esc = null; term.dirty = true; };       // 「クリア」のボタン: 画面も、さかのぼれる行も消す
+        term.write = (bytes) => {
+            for (const b of bytes) {
+                term.total++; term.text = (term.text + String.fromCharCode(b)).slice(-20000); term.dirty = true;
+                if (term.esc !== null) {
+                    // ESC [ 数字 ; 数字 文字
+                    if (term.esc === '' && b !== 0x5b) { term.esc = null; continue; }
+                    term.esc += String.fromCharCode(b);
+                    if (b >= 0x40 && b <= 0x7e && term.esc.length > 1) {
+                        const a = term.esc.slice(1, -1).split(';').map(x => parseInt(x, 10)), n = (k, d) => (Number.isFinite(a[k]) ? a[k] : d), ch = term.esc.slice(-1);
+                        if (ch === 'H' || ch === 'f') { term.r = Math.min(term.rows - 1, Math.max(0, n(0, 1) - 1)); term.c = Math.min(term.cols - 1, Math.max(0, n(1, 1) - 1)); }
+                        else if (ch === 'J') { if (n(0, 0) === 2) term.clear(); else { term.grid[term.r].fill(' ', term.c); for (let r = term.r + 1; r < term.rows; r++) term.grid[r] = term.blank(); } }
+                        else if (ch === 'K') term.grid[term.r].fill(' ', n(0, 0) === 2 ? 0 : term.c);
+                        else if (ch === 'A') term.r = Math.max(0, term.r - n(0, 1));
+                        else if (ch === 'B') term.r = Math.min(term.rows - 1, term.r + n(0, 1));
+                        else if (ch === 'C') term.c = Math.min(term.cols - 1, term.c + n(0, 1));
+                        else if (ch === 'D') term.c = Math.max(0, term.c - n(0, 1));
+                        term.esc = null;
+                    } else if (term.esc.length > 16) term.esc = null;
+                    continue;
+                }
+                if (b === 0x1b) term.esc = '';
+                else if (b === 0x0d) term.c = 0;
+                else if (b === 0x0a) { if (term.r === term.rows - 1) term.up(); else term.r++; }
+                else if (b === 0x08) term.c = Math.max(0, term.c - 1);
+                else if (b === 0x09) term.c = Math.min(term.cols - 1, (term.c + 8) & ~7);
+                else if (b === 0x07) { /* ベル */ }
+                else if (b >= 0x20) {
+                    if (term.c >= term.cols) { term.c = 0; if (term.r === term.rows - 1) term.up(); else term.r++; }
+                    term.grid[term.r][term.c++] = b < 0x7f ? String.fromCharCode(b) : '·';
+                }
+            }
+        };
+        term.key = (e) => {
+            const map = { Enter: [13], Backspace: [8], Tab: [9], Escape: [27], ArrowUp: [27, 91, 65], ArrowDown: [27, 91, 66], ArrowRight: [27, 91, 67], ArrowLeft: [27, 91, 68], Delete: [127] };
+            if (e.ctrlKey && e.key.length === 1 && /[a-z@\[\\\]^_]/i.test(e.key)) return [e.key.toUpperCase().charCodeAt(0) & 31];
+            if (e.ctrlKey || e.altKey || e.metaKey) return null;
+            if (map[e.key]) return map[e.key];
+            return e.key.length === 1 && e.key.charCodeAt(0) < 127 ? [e.key.charCodeAt(0)] : null;
+        };
+        term.show = () => {
+            if (!term.el) {
+                const el = term.el = document.createElement('div');
+                el.tabIndex = 0;
+                el.className = 'absolute bottom-4 right-4 rounded-2xl bg-slate-900/90 p-3 shadow-xl shadow-slate-900/20 ring-1 ring-slate-900/10 outline-none focus:ring-2 focus:ring-emerald-400';
+                el.innerHTML = `<div class='mb-1 flex items-baseline justify-between gap-4'><span class='text-sm font-semibold text-slate-200'>コンソール（FT245RL）</span><span class='flex items-baseline gap-3'><span data-k='hint' class='text-xs text-slate-400'>クリックしてキー入力</span><button data-k='clr' type='button' tabindex='-1' class='rounded bg-slate-700 px-2 py-0.5 text-xs text-slate-200 hover:bg-slate-600'>クリア</button></span></div>`
+                    + `<pre data-k='scr' class='m-0 whitespace-pre font-mono text-[11px] leading-[14px] text-emerald-300'></pre>`;
+                document.body.appendChild(el);
+                term.pre = el.querySelector('[data-k=scr]'); term.hint = el.querySelector('[data-k=hint]');
+                el.addEventListener('keydown', (e) => {
+                    if (e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) { e.preventDefault(); e.stopPropagation(); term.scroll(e.key === 'PageUp' ? term.rows - 1 : 1 - term.rows); return; }
+                    const b = term.key(e); if (!b) return; e.preventDefault(); e.stopPropagation(); term.pend.push(...b); term.scroll(-term.back);      // 打ったら今の画面へ戻る
+                });
+                // ホイールでさかのぼる（1 刻み 3 行）。Shift + PageUp / PageDown は 1 画面ずつ
+                el.addEventListener('wheel', (e) => { e.preventDefault(); e.stopPropagation(); term.scroll(-Math.sign(e.deltaY) * 3); }, { passive: false });
+                el.querySelector('[data-k=clr]').addEventListener('click', (e) => { e.stopPropagation(); term.wipe(); el.focus(); });
+                el.addEventListener('paste', (e) => { e.preventDefault(); for (const ch of (e.clipboardData?.getData('text') ?? '').replace(/\r?\n/g, '\r')) if (ch.charCodeAt(0) < 127) term.pend.push(ch.charCodeAt(0)); });
+                el.addEventListener('focus', () => { term.dirty = true; });
+                el.addEventListener('blur', () => { term.dirty = true; });
+                // 窓が小さいときは、右上のパネルに重ならない大きさまで縮める（6 割まで）
+                term.fit = () => {
+                    el.style.zoom = 1;
+                    const room = innerHeight - document.getElementById('ui-time').getBoundingClientRect().bottom - 32, roomW = innerWidth - 32;
+                    el.style.zoom = Math.max(0.6, Math.min(1, room / el.offsetHeight, roomW / el.offsetWidth));
+                };
+                addEventListener('resize', term.fit);
+                new ResizeObserver(term.fit).observe(document.getElementById('ui-time'));      // 右上のパネルは、エンジンの説明が入ると伸びる
+                requestAnimationFrame(() => { term.show(); term.fit(); });
+            }
+            if (!term.dirty) return;
+            term.dirty = false;
+            const focus = document.activeElement === term.el;
+            const tip = term.back ? `${term.back} 行前を表示中（ホイールを下へ回すと戻る）` : focus ? 'キー入力はコンソールへ（基板の外をクリックで戻る）' : 'クリックしてキー入力';
+            if (term.hint.textContent !== tip) term.hint.textContent = tip;
+            const all = term.back ? term.hist.concat(term.grid) : term.grid, top = all.length - term.rows - term.back;
+            term.pre.textContent = all.slice(top, top + term.rows).map((row, r) => (top + r === all.length - term.rows + term.r && focus && !term.back ? row.map((ch, c) => (c === term.c ? '█' : ch)) : row).join('')).join('\n');
+        };
+        // 1 コマごと: エンジンの FIFO から送信を取り出して画面へ、打ったキーを受信へ。精密版は 0.15 秒ごとに状態を読んで面倒を見る
+        term.busy = false; term.next = 0;
+        function pollConsole(now) {
+            const e = eng, d = fifoOf(e);
+            if (!d || switching) return;
+            if (term.pend.length) d.send(term.pend.splice(0));
+            if (e.kind !== 'proc' && !term.busy && now >= term.next) {
+                term.busy = true; term.next = now + 150;
+                e.readIcState().then((st) => { if (st && e === eng) SimDev.ftServe(d, st, e.writeIcState); }).catch(() => {}).finally(() => { term.busy = false; });
+            }
+            if (d.out.length) term.write(d.take());
+            term.show();
+        }
+
+        // ---- Z80 の実行ログ（左下）。Z80 の状態の中にある実行の記録（命令 64 個ぶんの輪）を 0.15 秒ごとに読み、逆アセンブルして並べる。
+        // 番地が 8000h 以上なら RAM の中身から、それより下は ROM の表から読む。Z80 の無い基板では出さない
+        // 実時間の段（高速版）では、ログを消して、エンジンにも記録を残させない（速すぎて読めないし、記録を残す区間は計算が遅くなる）。
+        // ほかの段へ移ったら出し直す。止めていた間の輪の中身は古いので、状態が 2 回新しくなる（記録を止める前に出したバッチが返りきる）まで待って、そこから先だけを並べる
+        const z80Log = { el: null, body: null, regs: null, seen: 0, lines: [], busy: false, next: 0, eng: null, off: false, skip: 0, last: null };
+        function pollZ80Log(now) {
+            const e = eng;
+            if (!e || switching) return;
+            const cpu = e.icExt.find(x => x.kind === PacketSim.IC_KIND.Z80);
+            if (!cpu) return;
+            const off = e.kind === 'proc' && SIM.nsPerSec >= 0.9e9;
+            if (z80Log.eng !== e || z80Log.off !== off) {
+                if (z80Log.off && !off) z80Log.skip = 2;                // 記録を止めていた: 輪の中身が新しくなるまで待つ
+                else if (z80Log.eng !== e && z80Log.skip) z80Log.skip = 2;
+                z80Log.eng = e; z80Log.off = off; z80Log.last = null;
+                e.setLog?.(!off);
+                if (z80Log.el) z80Log.el.classList.toggle('hidden', off);
+            }
+            if (off || z80Log.busy || now < z80Log.next) return;
+            if (!z80Log.el) {
+                const el = z80Log.el = document.createElement('div');
+                el.className = 'absolute bottom-4 left-4 w-[26rem] [zoom:1] rounded-2xl bg-white/80 p-4 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md';
+                el.innerHTML = `<div class='mb-1 flex items-baseline justify-between'><span class='text-sm font-semibold text-slate-700'>Z80 実行ログ</span><span data-k='regs' class='font-mono text-xs text-slate-500'></span></div>`
+                    + `<pre data-k='body' class='m-0 h-56 overflow-y-auto whitespace-pre font-mono text-xs leading-5 text-slate-800'></pre>`;
+                document.body.appendChild(el);
+                z80Log.body = el.querySelector('[data-k=body]'); z80Log.regs = el.querySelector('[data-k=regs]');
+            }
+            z80Log.busy = true; z80Log.next = now + 150;
+            e.readIcState().then((st) => {
+                if (!st || e !== eng) return;
+                const hex = (v, n = 2) => v.toString(16).toUpperCase().padStart(n, '0');
+                const rom = PacketSim.IC_MODELS['28C256'].lut, ram = e.icExt.find(x => x.kind === PacketSim.IC_KIND.RAM);
+                const mem = (a) => a < 0x8000 ? rom[a & (rom.length - 1)] : ram ? st[ram.off + (a & (ram.len - 1))] : 0xff;
+                const X = cpu.off, count = st[X + 22];
+                if (z80Log.skip) {
+                    if (st !== z80Log.last) { z80Log.last = st; z80Log.skip--; }
+                    if (z80Log.skip) return;
+                    if (z80Log.lines.length) z80Log.lines.push('  …（実時間の間は記録していない）');
+                    z80Log.seen = count;
+                }
+                if (count < z80Log.seen) { z80Log.seen = 0; z80Log.lines = []; }           // 電源の入れ直し
+                const fresh = count - z80Log.seen;
+                if (fresh > 64) z80Log.lines.push(`  …（${fresh - 64} 命令ぶんは読み飛ばした）`);
+                for (let i = Math.max(z80Log.seen, count - 64); i < count; i++) {
+                    const w = st[X + 24 + (i & 63)], pc = w & 0xffff, d = PacketSim.z80Disasm(mem, pc);
+                    z80Log.lines.push(`${hex(pc, 4)}  ${d.bytes.padEnd(8)}  ${d.text.padEnd(14)}  A=${hex((w >> 16) & 0xff)} B=${hex(w >>> 24)}`);
+                }
+                if (z80Log.lines.length > 300) z80Log.lines.splice(0, z80Log.lines.length - 300);
+                z80Log.regs.textContent = `${st[X + 19] ? 'HALT  ' : ''}PC=${hex(st[X + 23], 4)}  ${count} 命令`;
+                if (fresh > 0 || !z80Log.body.textContent) {
+                    z80Log.body.textContent = z80Log.lines.join('\n');
+                    z80Log.body.scrollTop = z80Log.body.scrollHeight;
+                }
+                z80Log.seen = count;
+            }).catch(() => {}).finally(() => { z80Log.busy = false; });
+        }
+        // ---- 8088 の実行の様子（左下）。8088 の状態の中にある記録（命令 64 個ぶんの CS:IP の輪）とレジスタを 0.3 秒ごとに読んで並べる。
+        // 逆アセンブラはまだ無いので、番地と、そこにある機械語（ROM の中のときだけ。先頭 4 バイト）を出す。8088 の無い基板では出さない
+        const i88Log = { el: null, body: null, regs: null, busy: false, next: 0, eng: null, off: false };
+        function pollI88Log(now) {
+            const e = eng;
+            if (!e || switching || i88Log.busy || now < i88Log.next) return;
+            const cpu = e.icExt.find(x => x.kind === PacketSim.IC_KIND.I88);
+            if (!cpu) return;
+            // 実時間の段（高速版）では、命令の記録を残させない（Z80 と同じ理由: 速すぎて読めないし、残す区間は計算が遅い）。レジスタだけを出す
+            const off = e.kind === 'proc' && SIM.nsPerSec >= 0.9e9;
+            if (i88Log.eng !== e || i88Log.off !== off) { i88Log.eng = e; i88Log.off = off; e.setLog?.(!off); }
+            if (!i88Log.el) {
+                const el = i88Log.el = document.createElement('div');
+                el.className = 'absolute bottom-4 left-4 w-[26rem] [zoom:1] rounded-2xl bg-white/80 p-4 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md';
+                el.innerHTML = `<div class='mb-1 flex items-baseline justify-between'><span class='text-sm font-semibold text-slate-700'>8088 の実行</span><span data-k='regs' class='font-mono text-xs text-slate-500'></span></div>`
+                    + `<pre data-k='body' class='m-0 h-56 overflow-y-auto whitespace-pre font-mono text-xs leading-5 text-slate-800'></pre>`;
+                document.body.appendChild(el);
+                i88Log.body = el.querySelector('[data-k=body]'); i88Log.regs = el.querySelector('[data-k=regs]');
+            }
+            i88Log.busy = true; i88Log.next = now + 300;
+            e.readIcState().then((st) => {
+                if (!st || e !== eng) return;
+                const hex = (v, n = 4) => v.toString(16).toUpperCase().padStart(n, '0');
+                const r = SimI88.regs(st, cpu.off), rom = PacketSim.IC_MODELS['28C256'].lut;
+                const bytes = (cs, ip) => { const lin = ((cs << 4) + ip) & 0xfffff; return lin < 0x80000 ? '（RAM）' : [0, 1, 2, 3].map(k => hex(rom[(lin + k) & (rom.length - 1)] & 0xff, 2)).join(' '); };
+                i88Log.regs.textContent = `${r.halt ? 'HALT  ' : ''}${hex(r.cs)}:${hex(r.ip)}  ${r.count} 命令`;
+                i88Log.body.textContent = [
+                    `AX=${hex(r.ax)} BX=${hex(r.bx)} CX=${hex(r.cx)} DX=${hex(r.dx)}`,
+                    `SI=${hex(r.si)} DI=${hex(r.di)} BP=${hex(r.bp)} SP=${hex(r.sp)}`,
+                    `DS=${hex(r.ds)} ES=${hex(r.es)} SS=${hex(r.ss)} FL=${hex(r.fl)}`,
+                    '', off ? '（実時間の間は、命令を記録していない）' : '直近の命令（番地と、そこの機械語）',
+                    ...(off ? [] : r.log.slice(-9).map(x => `${hex(x.cs)}:${hex(x.ip)}  ${bytes(x.cs, x.ip)}`)),
+                ].join('\n');
+            }).catch(() => {}).finally(() => { i88Log.busy = false; });
+        }
+        // ---- 障害: 手続きの版は、取り込む値が決まっていない・出力がぶつかる・書き込みが不確か、のどれかが起きたら止まる。
+        // 内容（種類、時刻、サイクル、アドレス、応答を左右したビット、余裕）を画面に出し、記録に残す（CircuitSimDebug.faults、JSON で保存できる）
+        const faults = [];
+        let faultBox = null;
+        function onFault(fl) {
+            playing = false; ui.play.textContent = '再生';
+            const hex = (v, n) => v.toString(16).toUpperCase().padStart(n, '0');
+            const rec = { ...fl, at: new Date().toISOString(), board: BOARD_KEY, clockHz: 1e9 / (2 * (eng?.halfNs ?? 1)) };
+            faults.push(rec);
+            console.error('回路の障害で停止', rec);
+            if (!faultBox) {
+                faultBox = document.createElement('div');
+                faultBox.id = 'fault';
+                faultBox.className = 'absolute left-1/2 top-4 z-40 w-[34rem] -translate-x-1/2 rounded-2xl bg-rose-50/95 p-4 text-sm text-rose-900 shadow-xl ring-1 ring-rose-300 backdrop-blur-md';
+                document.body.appendChild(faultBox);
+            }
+            faultBox.classList.remove('hidden');
+            faultBox.innerHTML = `<div class='mb-1 text-base font-semibold'>障害で停止しました</div>`
+                + `<div data-k='kinds' class='font-semibold'></div><pre data-k='body' class='m-0 mt-1 whitespace-pre-wrap font-mono text-xs leading-5'></pre>`
+                + `<div class='mt-2 flex gap-2'><button data-k='save' class='rounded-lg bg-white px-3 py-1 text-xs font-semibold ring-1 ring-rose-300 hover:bg-rose-100'>ログを保存（JSON）</button>`
+                + `<button data-k='close' class='rounded-lg bg-white px-3 py-1 text-xs font-semibold ring-1 ring-rose-300 hover:bg-rose-100'>閉じる</button>`
+                + `<span class='self-center text-xs text-rose-700'>やり直すには「リセット」（電源の入れ直し）</span></div>`;
+            faultBox.querySelector('[data-k=kinds]').textContent = fl.kinds.join(' / ');
+            faultBox.querySelector('[data-k=body]').textContent = [
+                `時刻 ${fmtSpan(fl.ns)}（回路内）、${fl.cycle}`,
+                `アドレス ${hex(fl.addr, 4)}h、出したデータ ${hex(fl.data, 2)}h`,
+                fl.key.length ? `応答を左右したビット: ${fl.key.join('、')}` : '',
+                ...fl.detail,
+                `時計 ${fmtHz(rec.clockHz)}（半周期 ${eng?.halfNs} ns）`,
+            ].filter(Boolean).join('\n');
+            faultBox.querySelector('[data-k=close]').onclick = () => faultBox.classList.add('hidden');
+            faultBox.querySelector('[data-k=save]').onclick = () => {
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(new Blob([JSON.stringify(faults, null, 2)], { type: 'application/json' }));
+                a.download = `circuitsim-fault-${Date.now()}.json`;
+                a.click();
+                URL.revokeObjectURL(a.href);
+            };
+        }
+        const hoverTip = document.createElement('div');
+        hoverTip.className = 'pointer-events-none fixed z-50 hidden rounded-lg bg-white/95 px-2.5 py-1.5 font-mono text-sm text-slate-800 shadow-lg ring-1 ring-slate-900/10';
+        document.body.appendChild(hoverTip);
+        const hoverRay = new THREE.Raycaster();
+        const hoverMouse = { x: 0, y: 0, on: false };
+        renderer.domElement.addEventListener('pointermove', (ev) => { hoverMouse.x = ev.clientX; hoverMouse.y = ev.clientY; hoverMouse.on = true; });
+        renderer.domElement.addEventListener('pointerleave', () => { hoverMouse.on = false; });
+        const netLabel = (name) => (name ?? '').replace(/^\//, '') || '（ネットなし）';
+        function distToPolyline(pts, x, y) {
+            let best = Infinity;
+            for (let i = 1; i < pts.length; i++) {
+                const a = pts[i - 1], b = pts[i], dx = b.x - a.x, dy = b.y - a.y, L2 = dx * dx + dy * dy;
+                const t = L2 > 0 ? Math.min(1, Math.max(0, ((x - a.x) * dx + (y - a.y) * dy) / L2)) : 0;
+                best = Math.min(best, Math.hypot(x - a.x - t * dx, y - a.y - t * dy));
+            }
+            return best;
+        }
+        function hoverHit(front, x, y) {
+            const TOL = 0.25;   // 細い配線でも当てやすいように、少し太らせて判定する [mm]
+            for (const it of padMaterials) {
+                const { fp, pad } = it;
+                if (!front && !pad.drill) continue;   // 表面実装のランドは表だけ
+                const th = THREE.MathUtils.degToRad(fp.rot), dx = x - pad.ax, dy = y - pad.ay;
+                const lx = dx * Math.cos(th) - dy * Math.sin(th), ly = dx * Math.sin(th) + dy * Math.cos(th);
+                if (Math.abs(lx) <= pad.w / 2 + TOL && Math.abs(ly) <= pad.h / 2 + TOL) return { name: `${fp.ref} の ${pad.num} 番（${netLabel(pad.net)}）`, v: it.v };
+            }
+            for (const it of viaMaterials) {
+                if (Math.hypot(x - it.via.x, y - it.via.y) <= it.via.size / 2 + TOL) return { name: `ビア（${netLabel(it.via.net)}）`, v: it.v };
+            }
+            let best = null, bestD = trackWidth / 2 + TOL;
+            for (const l of tracks.links) {
+                if ((l.e.layer === 'F.Cu') !== front) continue;
+                const d = distToPolyline(l.e.pts, x, y);
+                if (d <= bestD) { bestD = d; best = l; }
+            }
+            if (best) return { name: `${front ? '表' : '裏'}の配線（${netLabel(circuit.nodes[best.e.from]?.net)}）`, v: best.v };
+            return null;
+        }
+        function updateHover() {
+            let hit = null;
+            if (hoverMouse.on) {
+                const r = renderer.domElement.getBoundingClientRect();
+                hoverRay.setFromCamera(new THREE.Vector2((hoverMouse.x - r.left) / r.width * 2 - 1, -((hoverMouse.y - r.top) / r.height) * 2 + 1), camera);
+                const { origin, direction } = hoverRay.ray;
+                for (const front of [true, false]) {
+                    const t = (trackY(front ? 'F.Cu' : 'B.Cu') - origin.y) / direction.y;
+                    if (!(t > 0)) continue;
+                    hit = hoverHit(front, origin.x + t * direction.x - board.root.position.x, origin.z + t * direction.z - board.root.position.z);
+                    if (hit) break;
+                }
+            }
+            hoverTip.classList.toggle('hidden', !hit || hit.v === undefined);
+            if (hit && hit.v !== undefined) {
+                hoverTip.textContent = `${hit.name}  ${hit.v.toFixed(2)} V`;
+                hoverTip.style.left = `${hoverMouse.x + 14}px`;
+                hoverTip.style.top = `${hoverMouse.y + 14}px`;
+            }
+        }
+
+        let painted = null;                  // 最後に色を塗った結果（latest と同じ間は塗り直さない）
+        const glowScale = new THREE.Vector3();
+        function render(dtSec) {
+            // スイッチのボタン（押している間は沈める）
+            circuit.elements.forEach(e => {
+                if (e.type === TYPE.SWITCH && switchButtons[e.ref]) switchButtons[e.ref].position.y = held.has(e.ref) ? 3.6 : 4.25;
+            });
+            if (!latest) return;
+            const c = circuit, out = latest, spanNs = latest.spanNs;
+            const volt = (k) => k === undefined ? 0 : out.v[k];
+
+            // 色 = 電圧（0 V スカイ 〜 VDD ローズ）。配線 1 本は両端の平均の色
+            // 塗った電圧は .v に残す（カーソルを乗せたときの電圧の表示に使う）
+            // 塗り直すのは、新しい結果が届いたコマだけ（色は電圧だけで決まる。届いていないコマに同じ色を全部書き直すと、その分だけ計算の返事を受け取るのが遅れる）
+            const fresh = out !== painted;
+            painted = out;
+            if (fresh) for (const l of tracks.links) { l.v = (volt(l.e.from) + volt(l.e.to)) / 2; paint(l.m, l.v, l.e.layer === 'F.Cu'); }
+            if (fresh) for (const it of padMaterials) {
+                const { fp, pad, m, mb } = it;
+                // 配線につながっていないパッド（スイッチの反対側の足など）は、同じ番号のパッドの電圧
+                let k = c.padNode(fp, pad);
+                if (k === undefined) k = c.padNode(fp, fp.pads.find(p => p.num === pad.num && c.padNode(fp, p) !== undefined));
+                it.v = volt(k);
+                paint(m, it.v, true);
+                paint(mb, it.v);
+            }
+            if (fresh) for (const it of viaMaterials) {
+                it.v = volt(c.padNode(null, { ax: it.via.x, ay: it.via.y, net: it.via.net }));
+                paint(it.m, it.v, true);
+                paint(it.mb, it.v);
+            }
+            if (fresh) flushCopper();
+            updateHover();
+            const pulse = 0.85 + 0.15 * Math.sin(performance.now() / 180);   // ゆっくり明滅させる
+            const show = pinShowBox.value;
+            winOn ??= tw(WIN_ON); winOff ??= tw(WIN_OFF);
+            let nGlow = 0, winDirty = false;
+            glowScale.setScalar(1.56 * (0.9 + 0.1 * pulse));
+            for (const it of pinGlows) {
+                if (fresh) it.high = volt(c.padNode(it.fp, it.pad)) > it.vth;
+                if (it.high && show !== 'window') { mtx.compose(it.pos, camera.quaternion, glowScale); glowInst.setMatrixAt(nGlow++, mtx); }
+                if (it.wi !== undefined && it.shown !== it.high) { it.shown = it.high; winInst.setColorAt(it.wi, it.high ? winOn : winOff); winDirty = true; }
+            }
+            if (glowInst) { glowInst.count = nGlow; glowInst.instanceMatrix.needsUpdate = true; glowInst.material.opacity = 0.8 * pulse; }
+            if (winInst) { winInst.visible = show !== 'glow'; if (winDirty) winInst.instanceColor.needsUpdate = true; }
+            const badge = (el, v) => { el.className = v > vdd / 2 ? BADGE.high : BADGE.low; el.textContent = `${v.toFixed(2)} V`; };
+            for (const o of outputs) badge(o.el, volt(o.node));
+
+            // LED（最後のバッチの間に流れた平均の電流で光らせる）
+            c.elements.forEach((e, k) => {
+                if (e.type !== TYPE.DIODE || !ledMaterials[e.ref]) return;
+                const ma = Math.max(0, out.partAcc[partIndex.get(k)] / spanNs);
+                const f = Math.min(1, ma / LED_FULL_MA);
+                ledMaterials[e.ref].emissiveIntensity = 2.2 * f;
+                LED_OFF ??= tw('rose-300'); LED_ON ??= tw('red-500');
+                ledMaterials[e.ref].color.copy(LED_OFF).lerp(LED_ON, f);
+            });
+
+            // ドット: 配線の電流 [mA] に比例した速さで流す（見た目の表現。再生中だけ進める）。
+            // 速さはスケールで変える: 最も遅い 10^-11 で基準の半分、スケールを上げるほど速く（10^0 の手前で基準の 2.5 倍）。
+            // 実時間では動かさず、間隔を 4 分の 1 にして粒をつなげ、通り道を棒のように塗りつぶして見せる
+            const D = SETTINGS.dot, fill = SIM.nsPerSec >= 0.9e9;
+            const sp = fill ? D.spacingMm / 4 : D.spacingMm;   // 塗りつぶし: 粒の直径より十分狭く並べて棒に見せる
+            const speedMul = 0.5 * 5 ** Math.min(1, Math.max(0, (Math.log10(SIM.nsPerSec / 1e9) - X_MIN) / -X_MIN));
+            const maxStep = D.maxStepFrac * sp;
+            let n = 0;
+            // 伝搬: 配線 1 本 = 通り道 1 つ（配線の端の電流）。集中定数: ネットの配線を木とみなし、部品の電流から各区間の電流を出す
+            for (const p of out.coarse ? lumpedPathList : paths) {
+                let ma = 0;
+                if (out.coarse) for (const [e, cf] of p.coef) ma += cf * out.partAcc[e] / spanNs;
+                else for (const [e, cf] of p.coef) ma += cf * out.wireI[2 * wireIndex.get(e)];
+                if (Math.abs(ma) < D.minMa) continue;
+                if (dtSec > 0 && !fill) p.phase += Math.max(-maxStep, Math.min(maxStep, ma / 0.5 * D.mmPerSecAt05mA * speedMul * dtSec));
+                const scale = Math.min(1.3, Math.max(0.35, Math.sqrt(Math.abs(ma) / 0.5)));
+                for (let s = fill ? 0 : ((p.phase % sp) + sp) % sp; s < p.len; s += sp) {
+                    const [x, y] = pointOn(p, s);
+                    mtx.makeScale(scale, scale, scale).setPosition(x, p.y - 0.05, y);
+                    dots.setMatrixAt(n++, mtx);
+                }
+            }
+            dots.count = n;
+            dots.instanceMatrix.needsUpdate = true;
+
+            const [val, unit] = simNs >= 1e9 ? [`${Math.floor(simNs / 1e9)} s ${String(Math.floor(simNs / 1e6) % 1000).padStart(3, '0')}`, 'ms'] : simNs >= 1e6 ? [(simNs / 1e6).toFixed(4), 'ms'] : simNs >= 1e3 ? [(simNs / 1e3).toFixed(3), 'µs'] : [simNs.toFixed(2), 'ns'];
+            ui.timecode.textContent = val;
+            ui['time-unit'].textContent = unit;
+            ui['tick-no'].textContent = out.proc ? '手続き単位（論理は出来事、電圧は式）' : out.coarse ? '集中定数（配線の遅延なし）' : '伝搬（配線の遅延あり）';
+        }
+
+        // ---------------------------------------------------------------- 操作
+        let last = performance.now();
+        const NO_DRAW = new URLSearchParams(location.search).has('nodraw');
+        function animate(now) {
+            requestAnimationFrame(animate);
+            const gap = (now - last) / 1000, dtSec = Math.min(0.1, gap);
+            last = now;
+            stat.gap = Math.max(stat.gap, gap);
+            // バッチが 3 秒返ってこなければ、GPU の接続が切れたとみなしてつなぎ直す。数えるのは描画が動いている間だけ
+            // （ウインドウが裏に回って描画が止まっていた時間を数えると、戻った瞬間に誤ってつなぎ直してしまう）
+            if (busy) busyAcc += dtSec;
+            if (busy && busyAcc > 3 && !recovering) recover('計算の結果が返ってきません');
+            pump(dtSec);
+            render(playing ? dtSec : 0);
+            updateStat(now);
+            pollZ80Log(now);
+            pollI88Log(now);
+            pollConsole(now);
+            // 描画より計算を先にする: 高速版が実時間から遅れている間（進め残しが 50 ms ぶんを超えている間）は、3D の描画を間引く（4 コマに 1 回までは描く）。
+            // 計算と描画は同じ GPU の同じ順番待ちに並ぶので、描く回数を減らした分だけ計算の返事が早くなる
+            const behind = eng?.kind === 'proc' && playing && SIM.nsPerSec !== Infinity && owedNs > 0.05 * SIM.nsPerSec;
+            if (!NO_DRAW && (!behind || ++drawSkip > 3)) { renderer.render(scene, camera); drawSkip = 0; }
+            else if (!NO_DRAW) drawSkipped++;
+        }
+        let drawSkip = 0, drawSkipped = 0;       // 続けて間引いたコマの数、間引いたコマの合計
+        // 計測用: ?nodraw で 3D の描画を止める（計算の速さが描画にどれだけ引っ張られているかを見る）。描画の呼び出し数は CircuitSimDebug.draw() で読める
+        window.CircuitSimDebug = { scene: () => scene, batch: () => ({ maxTicks, log: batchLog.slice(-8), owedNs }), draw: () => ({ calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, skipped: drawSkipped }), faults, engine: () => eng, latest: () => latest, simNs: () => simNs, scale: () => scaleX, term, type: (text) => { for (const ch of text) term.pend.push(ch.charCodeAt(0)); }, setScale: (x) => setScale(x), handNote: () => handNote, partIndex, leds: () => Object.fromEntries(Object.entries(ledMaterials).map(([k, m]) => [k, +m.emissiveIntensity.toFixed(2)])) };
+
+        ui.play.onclick = () => { playing = !playing; ui.play.textContent = playing ? '停止' : '再生'; };
+        // リセット = 電源の入れ直し。時刻を 0 に戻し、スイッチをすべて離して、電圧 0 から計算し直す。スケールと刻みは変えない
+        ui.reset.onclick = () => {
+            swButtons.forEach(sw => { sw.latched = false; setSwitch(sw, false); });
+            latest = null; simNs = 0;                           // 引き継ぐ状態を捨てる（startEngine は latest が無ければ最初から始める）
+            if (faultBox) faultBox.classList.add('hidden');
+            if (!playing) { playing = true; ui.play.textContent = '停止'; }
+            ui.timecode.textContent = '0.00'; ui['time-unit'].textContent = 'ns';       // 停止中でも、戻ったことが分かるように
+            for (const o of outputs) o.el.textContent = '— V';
+            if (device && !recovering) startEngine().catch((e) => showError(e.message));
+        };
+        // 時間のスケール = 実時間に対する倍率の 10 の指数。スライダーの値 x で、回路内の時間は実時間の 10^x 倍で進む
+        // （x = -4 なら 1 秒に 100 µs）。段のボタンは、よく使う値へ一度に移る
+        const X_MIN = -10, X_MAX = 0;      // 左端 10^-10 = 100 ps/秒（10 ps 刻みで 1 秒に 10 刻み）、右端 10^0 = 実時間
+        let rebuildTimer = 0;
+        // 段: 画面の 1 秒 = 回路内の 1 s / 10 ms / 1 ms（上の列）、1 µs / 100 ns / 10 ns / 1 ns（下の列）。span = 12 列のうちの幅
+        const STEPS = [{ x: 0, label: '1 s', sub: '実時間', span: 4 }, { x: -2, label: '10 ms', sub: '100 分の 1', span: 4 }, { x: -3, label: '1 ms', sub: '1000 分の 1', span: 4 },
+            { x: -6, label: '1 µs', sub: '100 万分の 1', span: 3 }, { x: -7, label: '100 ns', sub: '1000 万分の 1', span: 3 }, { x: -8, label: '10 ns', sub: '1 億分の 1', span: 3 }, { x: -9, label: '1 ns', sub: '10 億分の 1', span: 3 }];
+        // 精密版の刻みは、スケールで決まる: 1 秒に 約 1000 刻み（1 µs/秒 → 1 ns、100 ns/秒 → 100 ps、10 ns/秒 より遅いと 10 ps）。10 倍ごとに切り替える
+        // （スライダーを少し動かすたびにエンジンを作り直さないため）。1 µs/秒 より速い所は 1 ns のまま（追いつかなければ、自動で粗くなる）
+        const tickFor = (x) => 10 ** Math.max(-2, Math.min(0, Math.round(x + 6)));
+        let scaleX = 0, wantTick = null;
+        ui['scale-steps'].innerHTML = STEPS.map((st, i) => `<button data-i='${i}' title='画面の 1 秒 = 回路内の ${st.label}（${st.sub}）' class='rounded-lg py-2 font-semibold ring-1 ring-slate-900/10'>${st.label}</button>`).join('');
+        const stepButtons = [...ui['scale-steps'].children];
+        const SPAN = { 3: 'col-span-3', 4: 'col-span-4' };
+        stepButtons.forEach((b, i) => { b.onclick = () => setScale(STEPS[i].x, { pick: true }); });
+        // スライダーは動かしている間も表示と速さを変える。エンジンの作り直し（方式や刻みが変わるとき）は、手が止まってから
+        ui['scale-slider'].oninput = (e) => setScale(+e.target.value, { delay: 400 });
+        function showKind() {
+            const k = eng?.kind === 'proc' ? '高速版（手続き単位。論理とファンアウトまで）' : eng ? `精密版（刻み ${fmtSpan(eng.dt)}。電圧を毎刻み解く）` : '';
+            ui['scale-kind'].textContent = k + (handNote ? ` · ${handNote}` : '');
+        }
+        // pick = 段のボタンで選んだ（刻みを、その段の値に必ず戻す）。delay = エンジンを作り直すまでの待ち [ms]
+        function setScale(x, { pick = false, delay = 50 } = {}) {
+            x = Math.round(Math.max(X_MIN, Math.min(X_MAX, x)) * 10) / 10;
+            const st = STEPS.find(s => s.x === x);
+            scaleX = x;
+            SIM.nsPerSec = 10 ** (x + 9); owed = 0; owedNs = 0; resetStat(1);
+            stepButtons.forEach((b, i) => { const on = STEPS[i].x === x; b.className = `${SPAN[STEPS[i].span]} rounded-lg py-2 font-semibold ring-1 ${on ? 'bg-sky-500 text-white ring-sky-500' : 'bg-white text-slate-700 ring-slate-900/10 hover:bg-slate-100'}`; });
+            if (+ui['scale-slider'].value !== x) ui['scale-slider'].value = String(x);
+            // 段の間の値は、1 秒に進む回路内の時間（有効数字 3 桁）と、実時間に対する倍率で出す
+            const span3 = (ns) => { const [d, u] = ns >= 1e9 ? [1e9, 's'] : ns >= 1e6 ? [1e6, 'ms'] : ns >= 1e3 ? [1e3, 'µs'] : ns >= 1 ? [1, 'ns'] : [1e-3, 'ps']; return `${+(ns / d).toPrecision(3)} ${u}`; };
+            ui['scale-text'].innerHTML = st && x === 0 ? '実時間' : `${st ? st.label : span3(SIM.nsPerSec)}<span class='text-xl'>/秒</span>`;
+            ui['scale-sub'].innerHTML = st ? (x === 0 ? '1 s/秒' : `実時間の ${st.sub}`) : `実時間の 10<sup>${x.toFixed(1).replace('-', '−')}</sup> 倍`;
+            const kind = kindFor(x), was = engineKind;
+            engineKind = kind;
+            // 精密版の刻みはスケールで決まる。決まる値が変わったときと、段のボタンで選んだときだけ合わせる
+            // （計算が追いつかずに自動で粗くなった刻みを、スライダーを少し動かすたびに戻して作り直さないため）
+            const tk = tickFor(x);
+            if (kind === 'tick' && (tk !== wantTick || pick)) { wantTick = tk; setTick(tk, Math.max(150, delay)); }
+            if (device && eng && kind !== was && !(kind === 'proc' && procNote)) {
+                clearTimeout(rebuildTimer);
+                rebuildTimer = setTimeout(() => startEngine().catch((e) => showError(e.message)), delay);
+            }
+        }
+        // 刻みを変える。計算は電圧と配線の電流を引き継いで続ける（電源投入からやり直さない）
+        function setTick(tickNs, delay = 150) {
+            if (!SIM.tickOptions.some(([v]) => v === tickNs)) setOptions(ui.tick, [...SIM.tickOptions, [tickNs, `${fmtSpan(tickNs)}（自動）`]], tickNs);
+            else setOptions(ui.tick, SIM.tickOptions, tickNs);
+            if (tickNs === SIM.tickNs) return;
+            SIM.tickNs = tickNs;
+            clearTimeout(rebuildTimer);                         // スライダーを動かしている間は作り直さない
+            if (device && eng?.kind !== 'proc') rebuildTimer = setTimeout(() => startEngine().catch((e) => showError(e.message)), delay);
+        }
+        setOptions(ui.tick, SIM.tickOptions, SIM.tickNs);
+        ui.tick.onchange = (e) => setTick(+e.target.value);
+        // 最初の段: Z80 の基板は実時間、ほかは 1 µs/秒。?scale=-5 のように 10 の指数で指定もできる（確認用。段に無い値でも動く）
+        setScale(QUERY.has('scale') ? +QUERY.get('scale') : BOARD.scale ?? -6);
+        // スイッチは押している間だけ入る。計算は止めず、次のバッチから効く
+        // スイッチのボタン。マウスでは 2 つ同時に押せないので、3 通りの押し方を用意する:
+        //   押している間だけ入る（既定）/ クリックで切り替え（BOARD.toggle に挙げた値のスイッチ。Shift + クリックならどのスイッチでも）/ 数字キー（同時押しできる）
+        const SW_STYLE = ['bg-rose-50 text-rose-600 ring-rose-200 hover:bg-rose-100', 'bg-sky-50 text-sky-600 ring-sky-200 hover:bg-sky-100'];
+        const SW_ON = ['ring-2', 'ring-slate-700', 'brightness-90'];
+        const swButtons = [];
+        const setSwitch = (sw, on) => {
+            if (on) sw.pressedAt = launches;
+            else if (held.has(sw.ref) && sw.pressedAt === launches && eng && playing) {       // 押してから、まだ 1 回もバッチを投げていない: 投げてから離す
+                lateRelease.push(() => setSwitch(sw, false));
+                return;
+            }
+            if (on) held.add(sw.ref); else held.delete(sw.ref);
+            sw.btn.classList.toggle(SW_ON[0], on); sw.btn.classList.toggle(SW_ON[1], on); sw.btn.classList.toggle(SW_ON[2], on);
+            sw.btn.textContent = (sw.toggle ? `${sw.label} = ${on ? 1 : 0}` : sw.label) + `  [${sw.key.toUpperCase()}]`;
+            applyInputs();
+            if (BOARD.describe) {           // 回路が決める「今の入力と正しい答え」の文
+                const isOn = (label) => swButtons.some(b => b.label === label && held.has(b.ref)) ? 1 : 0;
+                ui['board-status'].textContent = BOARD.describe(isOn);
+                ui['board-status'].classList.remove('hidden');
+            }
+        };
+        pcb.footprints.filter(f => circuit.switches.includes(f.ref)).sort((a, b) => a.ref.localeCompare(b.ref, 'en', { numeric: true })).forEach((fp, k) => {
+            const btn = document.createElement('button');
+            // キーの割り当ては BOARD.keys（スイッチの値 → キー）。無ければ値の頭文字
+            const sw = { ref: fp.ref, label: fp.value, btn, toggle: (BOARD.toggle ?? []).includes(fp.value), latched: false,
+                key: (BOARD.keys?.[fp.value] ?? fp.value[0]).toLowerCase() };
+            btn.id = `btn-${fp.value.toLowerCase()}`;
+            btn.title = `${sw.key.toUpperCase()} キー: 押している間だけ ${fp.value} が入る。` + (sw.toggle ? 'クリック: 0 / 1 を切り替える' : 'クリック: 押している間だけ。Shift + クリック: 押したまま');
+            btn.className = `flex-1 min-w-[4.5rem] rounded-lg py-1.5 text-xs font-semibold ring-1 ${SW_STYLE[k % 2]}`;
+            btn.onpointerdown = (e) => {
+                if (sw.toggle || e.shiftKey || sw.latched) { sw.latched = !held.has(sw.ref); setSwitch(sw, sw.latched); return; }
+                try { btn.setPointerCapture(e.pointerId); } catch {}
+                setSwitch(sw, true);
+            };
+            btn.onpointerup = btn.onpointercancel = () => { if (!sw.toggle && !sw.latched) setSwitch(sw, false); };
+            ui.switches.append(btn);
+            swButtons.push(sw);
+            setSwitch(sw, false);
+        });
+        // キーボード: 割り当てたキー（または数字キー 1, 2, ...）を押している間だけ、そのスイッチが入る。複数のキーを同時に押せる
+        const swOfKey = (e) => {
+            if (e.ctrlKey || e.altKey || e.metaKey) return undefined;
+            const k = e.key.toLowerCase();
+            return swButtons.find(sw => sw.key === k) ?? (/^[1-9]$/.test(k) ? swButtons[+k - 1] : undefined);
+        };
+        // フォーカスがボタンやプルダウンにあっても効くよう、ウインドウ全体で先に受ける（プルダウンの頭文字選択などは止める）
+        // BOARD.keyToggle なら、切り替え式のスイッチはキーを押すたびに 0 / 1 を切り替える
+        const keyFlips = (sw) => sw.toggle && BOARD.keyToggle;
+        addEventListener('keydown', (e) => {
+            if (term.el && document.activeElement === term.el) return;      // コンソールへ入力している間は、スイッチのキーを効かせない
+            const sw = swOfKey(e); if (!sw) return; e.preventDefault(); if (e.repeat) return;
+            if (keyFlips(sw)) { sw.latched = !held.has(sw.ref); setSwitch(sw, sw.latched); }
+            else { sw.latched = false; setSwitch(sw, true); }
+        }, true);
+        addEventListener('keyup', (e) => { if (term.el && document.activeElement === term.el) return; const sw = swOfKey(e); if (!sw) return; e.preventDefault(); if (keyFlips(sw)) return; sw.latched = false; setSwitch(sw, false); }, true);
+        // ウインドウに戻ったとき: 速さの集計と溜まった刻みを捨てる（離れていた時間を「遅れ」と数えないように）
+        const resume = () => { owed = 0; owedNs = 0; resetStat(2); last = performance.now(); };
+        addEventListener('focus', resume);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) resume(); });
+        addEventListener('blur', () => swButtons.forEach(sw => { if (!sw.latched) setSwitch(sw, false); }));   // ウインドウを離れたら、押しっぱなしにしない
+
+        // 描画は計算の準備を待たずに始める
+        requestAnimationFrame(animate);
+        // GPU につなぐ。接続が切れたら（別のアプリが全画面で GPU を取り直したときなど）、つなぎ直して電圧を引き継いで続ける
+        async function initGpu() {
+            const g = await SimEngine.initDevice();
+            device = g.device;
+            adapterName = `${g.adapterInfo?.vendor ?? '?'} ${g.adapterInfo?.architecture ?? ''}`.trim();
+            g.device.lost.then((info) => { if (device === g.device) recover(`GPU の接続が切れました（${info.message || info.reason}）`); });
+        }
+        let recovering = false;
+        async function recover(why) {
+            if (recovering) return;
+            recovering = true;
+            showError(`${why}。つなぎ直しています…`);
+            if (eng) eng.dead = true;
+            eng = null; busy = false; flight++;
+            for (;;) {
+                try { await initGpu(); await startEngine(); break; }
+                catch (e) { console.warn(e); await new Promise(r => setTimeout(r, 1500)); }
+            }
+            ui['load-error'].classList.add('hidden');
+            recovering = false;
+        }
+        window.__sim = { loseDevice: () => device.destroy(), state: () => ({ busy, playing, recovering, hasEngine: !!eng, simNs }) };   // 調査用
+        try { await initGpu(); await startEngine(); }
+        catch (e) { showError(`WebGPU を使えません: ${e.message}`); console.warn(e); }
+    </script>
+</body>
+</html>
