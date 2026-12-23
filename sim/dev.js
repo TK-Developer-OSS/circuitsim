@@ -13,7 +13,7 @@
 // icState の書き方は「icState[…] = 式;」だけにする（sim/engine.js の cacheState が rs / ws に書き換える。+= などは使わない）。
 (function (global) {
     'use strict';
-    const KIND = { FIFO: 6, SD: 7, XCV: 8, CF: 9, BUSM: 10, I88: 11, RAML: 12, POR: 13 };
+    const KIND = { FIFO: 6, SD: 7, XCV: 8, CF: 9, BUSM: 10, I88: 11, RAML: 12, POR: 13, AVR: 14 };
     // ---- FIFO（FT245RL）
     // 入力 bit 0〜7 = D0〜D7、8 = RD#（Low の間、受信の先頭のバイトを出す。上がると次へ進む）、9 = WR（立ち下がりで D を送信へ積む）
     // 出力 bit 0〜7 = D0〜D7（RD# が Low の間だけ）、8 = RXF#（Low = 受信がある）、9 = TXE#（Low = 送信できる）

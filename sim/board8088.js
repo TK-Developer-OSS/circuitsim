@@ -108,7 +108,7 @@
             else if (fp.ref === 'R2' && fp.pads.some(p => p.net === 'CPU_INTR') && (opt.timer === false || opt.reset === false)) { subst.push('R2: INTR を GND 側へ（タイマなし。割り込みは入らない）'); for (const p of fp.pads) if (p.net !== 'CPU_INTR') p.net = gnd; }
             else if (fp.value === 'BSS138') { to('2N7000', '2N7000 のモデルで代える'); fp.lib = 'Package_TO_SOT_THT:TO-92_Inline'; }
             const lib = fp.lib.split(':')[1] ?? fp.lib;
-            if (M[fp.value] || /^(R_|LED_|SW_|TO-92)/.test(lib)) fps.push(fp); else dropped.push(`${fp.ref} ${fp.value}`);
+            if (global.PacketSim.modelOf(fp.value) || /^(R_|LED_|SW_|TO-92)/.test(lib)) fps.push(fp); else dropped.push(`${fp.ref} ${fp.value}`);
         }
         return { fps, subst, dropped };
     }

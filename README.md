@@ -13,6 +13,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 - **Boards with a CPU run in real time.** A Z80 board (8 MHz) and an 8088 board (4.9 MHz) run at 1 second of circuit time per 1 second on screen.
 - **A small OS boots.** On the Z80 board, [tizix (A scratch-built, preemptive multitasking OS for Z80 and beyond (8-bit & 16-bit retro CPUs), engineered to thrive in just 32KB of RAM. Inspired by FUZIX, coded by AI.)](https://tk-developer-oss.github.io/tizix/) boots from an SD card, and you can type `ls` or `ps` in the on-screen console.
   On the 8088 board (a hand-wired wire-wrap board; its board data is not in this repository), the 8088 port of tizix boots from a CF card and its shell works.
+- **An Arduino Uno R3 board runs in real time.** The ATmega328P (16 MHz) runs its program with timers, PWM, UART, ADC and interrupts; the program is translated into shader code block by block, which runs at about 4.5 times real time. The bundled sketches (blink, serial, analog input, LED wave) are hand-assembled, not built with the Arduino toolchain. A `.hex` file can be loaded from the UI, but files produced by the Arduino IDE have not been tested yet.
 - **CPU instructions are tested.** All Z80 instructions pass the 67 tests of zexdoc. All 8088 instructions are compared against behaviour recorded on a real CPU (`tools/check_i88_ops.js`).
 - **Slowing time down switches to voltage-level simulation.** The time scale has 7 steps — 1 s, 10 ms and 1 ms of circuit time per on-screen second (fast engine), and 1 µs, 100 ns, 10 ns and 1 ns (precise engine) — plus a slider between them. On the Z80 boards, the state is handed over at an instruction boundary when the step changes.
 - **A new precise engine is in progress** (`sim/tensor.js`, not yet connected to the UI). On the same circuits it is 30–70 times faster than the current precise engine, and it runs 720,000 rows (2,048 copies of the ALU board) at 11 µs per tick.
@@ -23,7 +24,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 - **Runs a KiCad schematic netlist as a circuit** (`tools/net2board.py`), so wiring can be checked before a board is laid out.
 - **Shows wire-wrap boards** (`tools/pcb_wirewrap.py`): for a board without tracks, it draws a wire from pad to pad for each net. `tools/auto_place.py` moves parts left outside the board outline into free space inside it.
 - **Stops and records when something goes wrong**: latching a floating line, two outputs driving the same bus, latching data before it settles (setup time too short), an uncertain RAM write, and so on. The UI shows the circuit time, bus cycle type, address, and a timeline of every line in that cycle (it can be saved as JSON).
-- **CPU and device models**: Z80, 8088 (minimum mode), ROM, RAM, latches, bus buffers, FT245RL (USB FIFO), SD card (SPI), CF card (True IDE, 8-bit), 74-series and 74LVC1G logic, 2N7000, LEDs, resistors and switches.
+- **CPU and device models**: Z80, 8088 (minimum mode), ATmega328P, ROM, RAM, latches, bus buffers, FT245RL (USB FIFO), SD card (SPI), CF card (True IDE, 8-bit), 74-series and 74LVC1G logic, 2N7000, LEDs, resistors and switches.
 - **On-screen console**: a terminal on the FT245RL. It supports typing, pasting, scrollback (mouse wheel, Shift + PageUp / PageDown) and clearing.
 - **Sample boards** (choose with `?board=`)
 
@@ -32,6 +33,8 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
   | `z80` (default) | Z80 + ROM + RAM + LEDs, 8 MHz in real time |
   | `z80fast` | Same board with a program without delay loops (for slow-motion viewing) |
   | `tizix` | Z80 board that boots tizix |
+  | `uno` | Arduino Uno R3 (ATmega328P, 16 MHz), with a serial monitor and a sketch selector |
+  | `unoled` | The same Uno with 4 external LEDs on PWM pins, showing a brightness wave |
   | `alu` | 2-bit ALU (74LVC1G × 32) |
   | `dff74` | D flip-flop (74LS00) |
   | `dff` | D flip-flop (2N7000 × 13) |
@@ -58,7 +61,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 - The cost of each part was measured on the GPU (about 9.5 ns per 32-bit read from shared memory, about 25 ns per branch, and so on), and the engine was rebuilt to reduce the number of words each row reads per tick.
 
 ### General
-- **CPU instructions are written in one place only** (`sim/z80.js` for the Z80, `sim/i8088.js` for the 8088). The shaders (WGSL) for both engines are generated from them.
+- **CPU instructions are written in one place only** (`sim/z80.js` for the Z80, `sim/i8088.js` for the 8088, `sim/avr.js` for the ATmega328P and its peripherals). The shaders (WGSL) for both engines are generated from them.
 - **Works from `file://`.** ROM and disk images are stored as JS files (gzip + base64), so no special Chrome flags are needed. RAM and ROM contents live in GPU memory (VRAM).
 - **Rendering does not hold back computation.** Computation and rendering share the same GPU queue, so static part geometry is merged per material (on the 8088 board, draw calls went from 2,204 to 93), and frames are skipped while computation is behind.
 
@@ -74,6 +77,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 - One CPU per board. Supported parts are table-driven ICs, ROM, RAM, latches, bus buffers, the devices above, and NMOS transistors with a pull-up. Other circuits switch to the precise engine automatically.
 - Interrupts and reset are sampled only at instruction boundaries. Writes and device actions happen together at the end of each instruction. READY on the 8088 is not observed.
 - On the 8088 board, switching between the fast and precise engines restarts from power-on.
+- On the Uno board, the USB-side microcontroller (ATmega16U2), the DC jack regulator and the crystal are not simulated (the board is fixed to "powered from USB"; the serial monitor is wired straight to the ATmega328P's UART). The watchdog, analog comparator, input capture and bootloader are missing, and SPI / I2C have no devices attached. In the fast engine, PWM pins show their averaged voltage. ATmega328P instructions were checked against an independently written calculation (`tools/check_avr.js`), not against a real chip.
 
 ### Environment
 - Requires Chrome with WebGPU. three.js is loaded from a CDN (unpkg.com), so an internet connection is needed.
@@ -113,6 +117,8 @@ The other checks are described at the top of each `tools/check_*.js`.
 
 - `vendor/tailwindcss-browser-4.3.5.js`: Tailwind CSS (MIT License, `vendor/tailwindcss-LICENSE`).
 - `z80_tizix.data.js`: the tizix kernel ROM and SD card image ([tizix](https://tk-developer-oss.github.io/tizix/) is MIT License, Copyright (c) 2026 TK-Developer-OSS).
+
+- `uno_r3.kicad_pcb`: an Arduino Uno R3 board from [sabogalc/KiCad-Arduino-Boards](https://github.com/sabogalc/KiCad-Arduino-Boards) (WTFPL). It is a community redesign with a USB Type-C connector, not an official Arduino design file.
 
 ## License
 

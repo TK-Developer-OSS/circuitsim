@@ -19,9 +19,20 @@
     'use strict';
     const DEVS = global.SimDev ?? { wgsl: '' };     // バスにつながる装置（FT245RL、SD カード）の中身（sim/dev.js。先に読み込んでおく）
     const I88DEF = global.SimI88;       // 8088 の命令の定義（sim/i8088.js。先に読み込んでおく）
+    const AVRDEF = global.SimAvr;       // ATmega328P の命令と周辺（sim/avr.js。先に読み込んでおく）
     const Z80DEF = global.SimZ80;       // Z80 の命令の定義（sim/z80.js。先に読み込んでおく）
 
-    const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5 };
+    // 6〜9 はアナログの素子（create の集中定数だけが扱う。ほかの版は analogGuard で止まる）:
+    //   6 コンデンサ（a, b。p0 = 容量 [pF]）、7 電圧源（a = +、b = −。p0 = 内部抵抗 [kΩ]、p1 = 直流 [V]、p2 = 正弦波の振幅 [V]、p3 = 周波数 [Hz]）
+    //   8 オペアンプの入力段（a = 中の接点、b = V−、g = +入力、d = −入力。p0 = 出力抵抗 Ro [kΩ]、p1 = gm [mA/V]、p2 = 頭打ちの電流 [mA]）
+    //   9 オペアンプの出力段（a = 出力、b = V+、g = 中の接点、d = V−。p0 = 出力抵抗 [kΩ]、p1 = V+ からの電圧の落ち、p2 = V− からの電圧の落ち）
+    const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5, CAP: 6, VSRC: 7, OPGM: 8, OPOUT: 9 };
+    const hasGate = (t) => t === TYPE.NMOS || t === TYPE.OPGM || t === TYPE.OPOUT;       // g をつながった接点として扱う種類
+    const hasD = (t) => t === TYPE.OPGM || t === TYPE.OPOUT;                            // 4 本目の端子 d を持つ種類
+    // アナログの素子のある回路は、create（集中定数）だけで動かす。ほかの版では理由つきで止める
+    function analogGuard(f, who) {
+        if (f.partType.some(t => t >= TYPE.CAP)) throw new Error(`${who}: コンデンサ・電圧源・オペアンプのある回路は未対応です（集中定数の版で動かしてください）`);
+    }
     const NONE = 0xffffffff;
     const FIXED = 0xff;             // クラスタ内の番号の代わりに入れる「電圧固定のノード」の印
     const ROW_GROUPS = 32768;       // dispatch の 1 行のワークグループ数（これを超えたら 2 次元にする）
@@ -40,6 +51,7 @@
             partType: new Uint32Array(parts.length), partA: new Uint32Array(parts.length),
             partB: new Uint32Array(parts.length), partG: new Uint32Array(parts.length),   // G = ゲートのノード、スイッチは入力番号
             partP0: new Float32Array(parts.length), partP1: new Float32Array(parts.length),
+            partP2: new Float32Array(parts.length), partP3: new Float32Array(parts.length), partD: new Uint32Array(parts.length),   // アナログの素子の定数と 4 本目の端子
             lineIndex: lines, partIndex: parts,       // 元の素子番号
         };
         circuit.nodes.forEach((n, k) => { f.nodeC[k] = n.fixed === null ? n.c : 0; f.nodeFixed[k] = n.fixed ?? 0; });
@@ -49,6 +61,7 @@
             f.partType[i] = e.type; f.partA[i] = e.from; f.partB[i] = e.to; f.partG[i] = e.gate;
             if (e.type === TYPE.NMOS) { f.partP0[i] = e.vth; f.partP1[i] = e.k; }
             else if (e.type === TYPE.DIODE) { f.partP0[i] = e.is; f.partP1[i] = e.nvt; }
+            else if (e.type >= TYPE.CAP) { [f.partP0[i], f.partP1[i], f.partP2[i], f.partP3[i]] = [...e.p, 0, 0, 0, 0]; f.partD[i] = e.d ?? 0; }
             else f.partP0[i] = e.r;
         });
         f.ic = flattenIcs(circuit, parts);
@@ -86,7 +99,8 @@
     function onlyKinds(src, ext) {
         const strip = (tag) => { src = src.replace(new RegExp(`// <${tag}>[\\s\\S]*?// </${tag}>`, 'g'), ''); };
         if (!ext.some(e => e.kind === 5)) strip('z80');
-        if (!ext.some(e => e.kind >= 6)) strip('dev');
+        if (!ext.some(e => e.kind >= 6 && e.kind !== 14)) strip('dev');
+        if (!ext.some(e => e.kind === 14)) strip('avr');
         if (!ext.some(e => e.kind === 11)) strip('i88');
         return src;
     }
@@ -100,7 +114,7 @@
         const def = new Uint32Array(size), defF = new Float32Array(def.buffer);
         let pos = 8 * ics.length;
         // 状態の置き場所。中身の大きい IC（SD カード。bulk）は後ろへまとめる: 画面が毎コマ読み戻すのは、その手前（hotLen 語）まで
-        const nOutOf = (ic) => ic.pins.filter(p => p.role === 1 || p.role === 4).length;
+        const nOutOf = (ic) => (ic.kind === 14 ? 24 : ic.pins.filter(p => p.role === 1 || p.role === 4).length);
         const stOff = new Array(ics.length), init = [];
         let hotLen = -1;
         for (const bulk of [false, true]) ics.forEach((ic, i) => {
@@ -312,6 +326,18 @@ ${Z80DEF.tickCases('lutStart')}
 // 8088。命令と、足を動かす関数は sim/i8088.js にある
 ${I88DEF ? I88DEF.wgslTick() : ''}
 // </i88>
+// <avr>
+var<private> avPin: array<u32, 6>;                // A0〜A5 の足の接点
+var<private> avPull: u32;                         // プルアップの入っている足
+fn av_adcVal(ch: u32) -> u32 { return adcOf(0u, ch); }
+${AVRDEF ? AVRDEF.wgslTick() : 'fn icAvr(X: u32, lutStart: u32, inb: u32, first: bool, dt: f32) -> vec2<u32> { return vec2<u32>(0u); }'}
+fn adcOf(par: u32, ch: u32) -> u32 {              // ADC の値: 足の電圧 ÷ 電源の電圧。8 = 温度、14 = 内部の 1.1 V、15 = GND
+    if (ch == 14u) { return 225u; }
+    if (ch == 8u) { return 352u; }
+    if (ch > 5u) { return 0u; }
+    return u32(clamp(floor(V(avPin[ch]) / 5.0 * 1024.0), 0.0, 1023.0));
+}
+// </avr>
 
 @compute @workgroup_size(${WG})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -374,6 +400,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // <i88>
     else if (kind == 11u) { res = icI88(X, lutStart, inBits, first); }
     // </i88>
+    // <avr>
+    else if (kind == 14u) {
+        for (var p = 0u; p < nPins; p++) { let o = pinStart + 4u * p; if (icDef[o + 1u] == 4u) { let b = icDef[o + 2u] >> 8u; if (b >= 8u && b < 14u) { avPin[b - 8u] = icDef[o]; } } }
+        res = icAvr(X, lutStart, inBits, first, T.dt);
+        avPull = icState[X + 38u];
+    }
+    // </avr>
 
     var outBits = icState[st + 4u];
     var enBits = icState[st + 5u];
@@ -434,6 +467,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!driving && role != 1u) {       // 入力の足、または出力を切っている兼用の足
             if (clampG > 0.0) { gUp = clampG; vUp = refG - 0.5; gDn = clampG; vDn = refV + 0.5; }     // CMOS: 保護ダイオード
             else { gUp = P(par, 8u) * k; vUp = refG + P(par, 9u); }                                   // TTL: Low のとき電流が流れ出す
+            // <avr>
+            if (kind == 14u && role == 4u && ((avPull >> (icDef[o + 2u] >> 8u)) & 1u) == 1u) { gUp = -k / 35.0; vUp = refV; }      // 内蔵のプルアップ（35 kΩ）
+            // </avr>
         }
         let pe = icDef[o + 3u];
         if (pe != NONE) {
@@ -547,7 +583,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (fa && fb) union(a, b);
             if (fa || fb) {
                 anchor[p] = fa ? a : b;
-                if (f.partType[p] === TYPE.NMOS && floating(f.partG[p])) union(anchor[p], f.partG[p]);
+                if (hasGate(f.partType[p]) && floating(f.partG[p])) union(anchor[p], f.partG[p]);
+                if (hasD(f.partType[p]) && floating(f.partD[p])) union(anchor[p], f.partD[p]);
             }
         }
         // 部品のあるクラスタを先に並べる（同じワークグループの仕事の重さをそろえる）
@@ -578,10 +615,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         for (let p = 0; p < EP; p++) if (anchor[p] >= 0) {
             const c = id[find(anchor[p])];
-            const g = f.partType[p] === TYPE.NMOS ? local[f.partG[p]] : FIXED;
+            const g = hasGate(f.partType[p]) ? local[f.partG[p]] : FIXED;
+            const d = hasD(f.partType[p]) ? local[f.partD[p]] : FIXED;
             const at = cl[4 * c + 2] + 2 * cl[4 * c + 3]++;
             cl[at] = p;
-            cl[at + 1] = local[f.partA[p]] | (local[f.partB[p]] << 8) | (g << 16);
+            cl[at + 1] = (local[f.partA[p]] | (local[f.partB[p]] << 8) | (g << 16) | (d << 24)) >>> 0;
         }
         return { cl, NC, withParts, maxNodes };
     }
@@ -683,6 +721,32 @@ fn partEval(kind: u32, p: vec4<f32>, va: f32, vb: f32, vg: f32, pressed: bool) -
 
 `;
 
+    // アナログの素子（種類 6〜9）の a → b の電流と、4 つの端子の電圧による微分。vg は種類ごとの「決まった電圧」:
+    //   6 コンデンサ: 刻みの始めの a − b の電圧（後退オイラー。p.x = 容量 ÷ 刻み）
+    //   7 電圧源: 今の刻みの起電力（p.x = 1 ÷ 内部抵抗）
+    //   8 オペアンプの入力段: vg = +入力、vd = −入力。中の接点へ gm·Δv を流し込む（頭打ちの電流で tanh にする = スルーレート）、Ro で V− へ逃がす
+    //   9 オペアンプの出力段: vg = 中の接点、vb = V+、vd = V−。出力を「中の接点の電圧を電源の内側に収めた値」へ出力抵抗で引く（電流は V+ の端子と出し入れする）
+    const wgslPartEvalX = /* wgsl */ `
+struct CurX { i: f32, ga: f32, gb: f32, gg: f32, gd: f32 }
+fn smax(a: f32, b: f32) -> vec2<f32> {           // なめらかな max（幅 50 mV）と、a による微分
+    let d = a - b;
+    let r = sqrt(d * d + 0.0025);
+    return vec2<f32>(0.5 * (a + b + r), 0.5 * (1.0 + d / r));
+}
+fn partEvalX(kind: u32, p: vec4<f32>, va: f32, vb: f32, vg: f32, vd: f32) -> CurX {
+    if (kind == 6u || kind == 7u) { return CurX(p.x * (va - vb - vg), p.x, -p.x, 0.0, 0.0); }
+    if (kind == 8u) {
+        let th = tanh(clamp(p.y * (vg - vd) / p.z, -15.0, 15.0));
+        let s = p.y * (1.0 - th * th);
+        return CurX(p.x * (va - vb) - p.z * th, p.x, -p.x, -s, s);
+    }
+    let m1 = smax(vg, vd + p.z);                 // 下の端（V− + 落ち）より上に
+    let m2 = smax(-m1.x, p.y - vb);              // 上の端（V+ − 落ち）より下に
+    let tgt = -m2.x;
+    return CurX(p.x * (va - tgt), p.x, -p.x * (1.0 - m2.y), -p.x * m2.y * m1.y, -p.x * m2.y * (1.0 - m1.y));
+}
+`;
+
     const wgslClusters = (WG, K) => wgslCommon(WG) + /* wgsl */ `
 @group(1) @binding(0) var<storage, read_write> q: array<f32>;
 @group(1) @binding(1) var<storage, read> nodeInfo: array<vec4<f32>>;
@@ -696,7 +760,41 @@ fn partEval(kind: u32, p: vec4<f32>, va: f32, vb: f32, vg: f32, pressed: bool) -
 
 const K = ${K}u;
 ${wgslPartEval}
+${wgslPartEvalX}
 struct Ends { va: f32, vb: f32, vg: f32, pressed: bool }
+fn endV(l: u32, n: u32, v: ptr<function, array<f32, K>>) -> f32 {
+    if (l < K) { return (*v)[l]; }
+    return nodeInfo[n].y * T.scale;
+}
+// 部品 1 個の a → b の電流と微分（v = 今の電圧、vs = 刻みの始めの電圧）
+fn clusterPart(pe: u32, loc: u32, h: vec4<u32>, p: vec4<f32>, v: ptr<function, array<f32, K>>, vs: ptr<function, array<f32, K>>) -> CurX {
+    let la = loc & 0xffu;
+    let lb = (loc >> 8u) & 0xffu;
+    let lg = (loc >> 16u) & 0xffu;
+    let va = endV(la, h.y, v);
+    if (h.x >= 6u) {
+        let vb = endV(lb, h.z, v);
+        var vg = 0.0;
+        var vd = 0.0;
+        if (h.x == 6u) { vg = endV(la, h.y, vs) - endV(lb, h.z, vs); }
+        else if (h.x == 7u) {
+            // 起電力 = 直流 + 振幅 · sin(2π · 周波数 · 時刻)。p.w = 1 刻みに進む周期の数。刻みの番号を上下に分けて、f32 の丸めで時刻が揺れないようにする
+            let ph = fract(fract(f32(T.tick >> 12u) * (p.w * 4096.0)) + f32(T.tick & 4095u) * p.w);
+            vg = p.y + p.z * sin(6.2831853 * ph);
+        } else {
+            vg = endV(lg, h.w, v);
+            vd = endV(loc >> 24u, part[2u * pe + 1u].w, v);
+        }
+        return partEvalX(h.x, p, va, vb, vg, vd);
+    }
+    var en = Ends(va, 0.0, 0.0, false);
+    if (lb < K) { en.vb = (*v)[lb]; } else { en.vb = nodeInfo[h.z].y * T.scale; }
+    if (h.x == 1u) { en.vg = endV(lg, h.w, v); }
+    if (h.x == 2u) { en.pressed = ((inputs[h.w >> 5u] >> (h.w & 31u)) & 1u) == 1u; }
+    if (h.x == 5u) { en.vb = bitcast<f32>(h.w); }
+    let c = partEval(h.x, p, en.va, en.vb, en.vg, en.pressed);
+    return CurX(c.i, c.ga, c.gb, c.gg, 0.0);
+}
 
 @compute @workgroup_size(${WG})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -714,6 +812,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var q0: array<f32, K>;
     var v0: array<f32, K>;
     var v: array<f32, K>;
+    var vs: array<f32, K>;      // 刻みの始めの電圧（コンデンサが使う）
     // 配線のパケットを足す
     for (var i = 0u; i < n; i++) {
         let nd = cl[ns + i];
@@ -731,6 +830,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // 初期値は前の刻みの終わりの電圧。強い部品（導通した LED、押したスイッチ）が電圧を押さえているノードでは、
         // 配線のパケットを足した電圧 v0 は解から大きく外れるが、前の刻みの電圧は解のすぐ近くにある
         v[i] = qp / info.x;
+        vs[i] = v[i];
     }
     if (ne == 0u) {                 // 部品のないノード
         q[node[0]] = q0[0];
@@ -754,27 +854,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let la = loc & 0xffu;
             let lb = (loc >> 8u) & 0xffu;
             let lg = (loc >> 16u) & 0xffu;
+            let ld = loc >> 24u;
             let h = part[2u * pe];
             let p = bitcast<vec4<f32>>(part[2u * pe + 1u]);
-            var en = Ends(0.0, 0.0, 0.0, false);
-            if (la < K) { en.va = v[la]; } else { en.va = nodeInfo[h.y].y * T.scale; }
-            if (lb < K) { en.vb = v[lb]; } else { en.vb = nodeInfo[h.z].y * T.scale; }
-            if (h.x == 1u) { if (lg < K) { en.vg = v[lg]; } else { en.vg = nodeInfo[h.w].y * T.scale; } }
-            if (h.x == 2u) { en.pressed = ((inputs[h.w >> 5u] >> (h.w & 31u)) & 1u) == 1u; }
-            if (h.x == 5u) { en.vb = bitcast<f32>(h.w); }
-            let cu = partEval(h.x, p, en.va, en.vb, en.vg, en.pressed);
+            let cu = clusterPart(pe, loc, h, p, &v, &vs);
             let d = T.dt;
             if (la < K) {
                 F[la] += d * cu.i;
                 J[la * K + la] += d * cu.ga;
                 if (lb < K) { J[la * K + lb] += d * cu.gb; }
                 if (lg < K) { J[la * K + lg] += d * cu.gg; }
+                if (ld < K) { J[la * K + ld] += d * cu.gd; }
             }
             if (lb < K) {
                 F[lb] -= d * cu.i;
                 J[lb * K + lb] -= d * cu.gb;
                 if (la < K) { J[lb * K + la] -= d * cu.ga; }
                 if (lg < K) { J[lb * K + lg] -= d * cu.gg; }
+                if (ld < K) { J[lb * K + ld] -= d * cu.gd; }
             }
         }
         // J·x = F をガウスの消去法（部分ピボット選択）で解く
@@ -815,28 +912,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // 求めた電圧で部品のパケットを決めて、電荷を確定する
+    // アナログの素子（種類 6 以上）のある塊は、求めた電圧そのものを状態にする: 大きなコンデンサや内部抵抗の小さい電圧源は、
+    // 1 刻みに接点の浮遊容量（2 pF）の何百万倍もの電荷を出し入れする。それを足し引きした残りで電圧を決めると、単精度の丸めが数 V の誤差になった
+    var analog = false;
     for (var k = 0u; k < ne; k++) {
         let pe = cl[es + 2u * k];
         let loc = cl[es + 2u * k + 1u];
         let la = loc & 0xffu;
         let lb = (loc >> 8u) & 0xffu;
-        let lg = (loc >> 16u) & 0xffu;
         let h = part[2u * pe];
         let p = bitcast<vec4<f32>>(part[2u * pe + 1u]);
-        var en = Ends(0.0, 0.0, 0.0, false);
-        if (la < K) { en.va = v[la]; } else { en.va = nodeInfo[h.y].y * T.scale; }
-        if (lb < K) { en.vb = v[lb]; } else { en.vb = nodeInfo[h.z].y * T.scale; }
-        if (h.x == 1u) { if (lg < K) { en.vg = v[lg]; } else { en.vg = nodeInfo[h.w].y * T.scale; } }
-        if (h.x == 2u) { en.pressed = ((inputs[h.w >> 5u] >> (h.w & 31u)) & 1u) == 1u; }
-        if (h.x == 5u) { en.vb = bitcast<f32>(h.w); }
-        let d = partEval(h.x, p, en.va, en.vb, en.vg, en.pressed).i * T.dt;
+        let d = clusterPart(pe, loc, h, p, &v, &vs).i * T.dt;
         if (la < K) { q0[la] -= d; }
         if (lb < K) { q0[lb] += d; }
         acc[pe] += d;
+        if (h.x >= 6u) { analog = true; }
     }
     for (var i = 0u; i < n; i++) {
-        q[node[i]] = q0[i];
-        if (slot[i] > 0u) { acc[probeBase + (slot[i] - 1u) * T.batchCap + T.tickInBatch] = q0[i] / cap[i]; }
+        var qn = q0[i];
+        if (analog) { qn = v[i] * cap[i]; }
+        q[node[i]] = qn;
+        if (slot[i] > 0u) { acc[probeBase + (slot[i] - 1u) * T.batchCap + T.tickInBatch] = qn / cap[i]; }
     }
     acc[T.partCount + c] = max(acc[T.partCount + c], f32(it));
 }
@@ -852,10 +948,169 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     const stripKernel = (src, WG, name) => src.slice(wgslCommon(WG).length)
         .replace(/^@group\(1\).*$/gm, '')
         .replace(/@compute @workgroup_size\(\d+\)\s*fn main\(@builtin\(global_invocation_id\) gid: vec3<u32>\)/, `fn ${name}(gid: vec3<u32>)`);
+    // 協調版の塊（まとめ版の中で、アナログの素子のある回路に使う）: ワークグループの全スレッドで塊を 1 個ずつ解く。
+    // オペアンプの帰還では回路のほぼ全体が 1 つの塊になり（接点 17）、1 スレッドが K × K の行列を手元のメモリに持って消去していた。
+    // 手元のメモリに入りきらず VRAM の待ちになり、反復 3 回で 1 刻み約 300 µs かかった。
+    // 行列はワークグループの共有メモリに置き、部品の電流はスレッド 1 本 = 部品 1 個、行列の組み立ては 1 本 = 行 1 本、
+    // 消去は 1 本 = 要素 1 個で分ける。計算の式は 1 スレッドの版と同じ（足す順番だけが違う）。
+    // STOP（opt.coopStop、計測用）: 0 = 準備まで、1 = 部品の電流まで、2 = 組み立てまで、3 = 消去まで（どれも反復 1 回で打ち切る）
+    const wgslCoop = (WGF, K, PMAX, STOP = 9) => /* wgsl */ `
+var<workgroup> cJ: array<f32, ${K * K}>;
+var<workgroup> cF: array<f32, ${K}>;
+var<workgroup> cV: array<f32, ${K}>;
+var<workgroup> cVs: array<f32, ${K}>;
+var<workgroup> cV0: array<f32, ${K}>;
+var<workgroup> cQ0: array<f32, ${K}>;
+var<workgroup> cCap: array<f32, ${K}>;
+var<workgroup> cNode: array<u32, ${K}>;
+var<workgroup> cSlot: array<u32, ${K}>;
+var<workgroup> cCu: array<CurX, ${PMAX}>;
+var<workgroup> cU: vec4<u32>;            // (接点の数, 部品の数, 反復を終えるか, アナログか)
+fn clusterCoop(c: u32, tid: u32) {
+    if (tid == 0u) {
+        var an = 0u;
+        for (var k = 0u; k < cl[4u * c + 3u]; k++) { if (part[2u * cl[cl[4u * c + 2u] + 2u * k]].x >= 6u) { an = 1u; } }
+        cU = vec4<u32>(cl[4u * c + 1u], cl[4u * c + 3u], 0u, an);
+    }
+    let hd = workgroupUniformLoad(&cU);
+    let n = hd.x;
+    let ne = hd.y;
+    let ns = cl[4u * c];
+    let es = cl[4u * c + 2u];
+    let probeBase = T.partCount + T.clusterCount;
+    for (var i = tid; i < n; i += ${WGF}u) {
+        let nd = cl[ns + i];
+        let info = nodeInfo[nd];
+        var s = 0.0;
+        for (var k = u32(lineAdj[nd]); k < u32(lineAdj[nd + 1u]); k++) {
+            let a = lineAdj[k];
+            let d = lineState[u32(abs(a) - 1)] * T.dt;
+            if (a > 0) { s += d; } else { s -= d; }
+        }
+        cNode[i] = nd; cCap[i] = info.x; cSlot[i] = u32(info.z);
+        let qp = q[nd];
+        cQ0[i] = qp + s;
+        cV0[i] = cQ0[i] / info.x;
+        cV[i] = qp / info.x;
+        cVs[i] = cV[i];
+    }
+    workgroupBarrier();
+    if (${STOP}u == 0u) { return; }
+    if (ne == 0u) {
+        if (tid == 0u) {
+            q[cNode[0]] = cQ0[0];
+            if (cSlot[0] > 0u) { acc[probeBase + (cSlot[0] - 1u) * T.batchCap + T.tickInBatch] = cV0[0]; }
+        }
+        workgroupBarrier();
+        return;
+    }
+    var pv: array<f32, K>;
+    var pvs: array<f32, K>;
+    for (var i = 0u; i < n; i++) { pvs[i] = cVs[i]; }
+    let d = T.dt;
+    var it = 0u;
+    loop {
+        for (var i = 0u; i < n; i++) { pv[i] = cV[i]; }
+        for (var k = tid; k < ne; k += ${WGF}u) {
+            let pe = cl[es + 2u * k];
+            cCu[k] = clusterPart(pe, cl[es + 2u * k + 1u], part[2u * pe], bitcast<vec4<f32>>(part[2u * pe + 1u]), &pv, &pvs);
+        }
+        workgroupBarrier();
+        if (${STOP}u == 1u) { break; }
+        // 行ごとに組み立てる（自分の行に足のある部品だけ足す）
+        for (var r = tid; r < n; r += ${WGF}u) {
+            var fr = cCap[r] * (cV[r] - cV0[r]);
+            for (var j = 0u; j < n; j++) { cJ[r * K + j] = 0.0; }
+            cJ[r * K + r] = cCap[r];
+            for (var k = 0u; k < ne; k++) {
+                let loc = cl[es + 2u * k + 1u];
+                let la = loc & 0xffu;
+                let lb = (loc >> 8u) & 0xffu;
+                let lg = (loc >> 16u) & 0xffu;
+                let ld = loc >> 24u;
+                if (la != r && lb != r) { continue; }
+                let cu = cCu[k];
+                var sg = 1.0;
+                if (lb == r) { sg = -1.0; }
+                fr += sg * d * cu.i;
+                if (la < K) { cJ[r * K + la] += sg * d * cu.ga; }
+                if (lb < K) { cJ[r * K + lb] += sg * d * cu.gb; }
+                if (lg < K) { cJ[r * K + lg] += sg * d * cu.gg; }
+                if (ld < K) { cJ[r * K + ld] += sg * d * cu.gd; }
+            }
+            cF[r] = fr;
+        }
+        workgroupBarrier();
+        if (${STOP}u == 2u) { break; }
+        // ガウスの消去法（部分ピボット選択）。対角より下の列は、あとで読まないので書き換えない
+        for (var col = 0u; col < n; col++) {
+            if (tid == 0u) {
+                var piv = col;
+                var best = abs(cJ[col * K + col]);
+                for (var r = col + 1u; r < n; r++) { let a = abs(cJ[r * K + col]); if (a > best) { best = a; piv = r; } }
+                if (piv != col) {
+                    for (var j = col; j < n; j++) { let t = cJ[col * K + j]; cJ[col * K + j] = cJ[piv * K + j]; cJ[piv * K + j] = t; }
+                    let t = cF[col]; cF[col] = cF[piv]; cF[piv] = t;
+                }
+            }
+            workgroupBarrier();
+            let w = n - col;
+            let dd = cJ[col * K + col];
+            for (var e = tid; e < (w - 1u) * w; e += ${WGF}u) {
+                let r = col + 1u + e / w;
+                let j = col + e % w;
+                let m = cJ[r * K + col] / dd;
+                if (j == col) { cF[r] -= m * cF[col]; } else { cJ[r * K + j] -= m * cJ[col * K + j]; }
+            }
+            workgroupBarrier();
+        }
+        if (${STOP}u == 3u) { break; }
+        if (tid == 0u) {
+            var step = 0.0;
+            for (var ii = 0u; ii < n; ii++) {
+                let i = n - 1u - ii;
+                var s = cF[i];
+                for (var j = i + 1u; j < n; j++) { s -= cJ[i * K + j] * cF[j]; }
+                cF[i] = s / cJ[i * K + i];
+            }
+            for (var i = 0u; i < n; i++) {
+                let x = clamp(cF[i], -T.maxStep, T.maxStep);
+                cV[i] -= x;
+                step = max(step, abs(x));
+            }
+            cU.z = select(0u, 1u, step < T.stepTol || it + 1u >= T.maxIt);
+        }
+        it++;
+        if (workgroupUniformLoad(&cU).z != 0u) { break; }
+    }
+    // 求めた電圧で部品のパケットを決めて、電荷を確定する
+    for (var i = 0u; i < n; i++) { pv[i] = cV[i]; }
+    for (var k = tid; k < ne; k += ${WGF}u) {
+        let pe = cl[es + 2u * k];
+        let dq = clusterPart(pe, cl[es + 2u * k + 1u], part[2u * pe], bitcast<vec4<f32>>(part[2u * pe + 1u]), &pv, &pvs).i * d;
+        cCu[k].i = dq;
+        acc[pe] += dq;
+    }
+    workgroupBarrier();
+    for (var r = tid; r < n; r += ${WGF}u) {
+        var qn = cQ0[r];
+        for (var k = 0u; k < ne; k++) {
+            let loc = cl[es + 2u * k + 1u];
+            if ((loc & 0xffu) == r) { qn -= cCu[k].i; }
+            if (((loc >> 8u) & 0xffu) == r) { qn += cCu[k].i; }
+        }
+        if (hd.w != 0u) { qn = cV[r] * cCap[r]; }
+        q[cNode[r]] = qn;
+        if (cSlot[r] > 0u) { acc[probeBase + (cSlot[r] - 1u) * T.batchCap + T.tickInBatch] = qn / cCap[r]; }
+    }
+    if (tid == 0u) { acc[T.partCount + c] = max(acc[T.partCount + c], f32(it)); }
+    workgroupBarrier();
+}
+`;
     // sh = 共有メモリに載せる配列の長さ（{ q, nodeInfo, part, cl, icDef, icState, lineAdj }）。null なら全部 VRAM のまま。
     // 載せるときは、バッチの始めに VRAM から写し、刻みは共有メモリの上で回し、終わりに書き換わる配列（q、part、icState）を書き戻す
     const SHARED = [['q', 'f32', 1], ['nodeInfo', 'vec4<f32>', 0], ['part', 'vec4<u32>', 1], ['cl', 'u32', 0], ['icDef', 'u32', 0], ['icState', 'u32', 1], ['lineAdj', 'i32', 0]];
-    const wgslFused = ({ WGF, EL, NI, NC, K, icSrc, sh }) => {
+    const wgslFused = ({ WGF, EL, NI, NC, K, icSrc, sh, coop, coopStop = 9 }) => {
         const g = (name) => sh ? 'g_' + name : name;     // VRAM 側の名前
         const copy = (dir) => sh ? SHARED.filter(([, , back]) => dir === 'in' || back).map(([name]) =>
             dir === 'in' ? `for (var i = tid; i < ${sh[name]}u; i += ${WGF}u) { ${name}[i] = g_${name}[i]; }`
@@ -887,6 +1142,7 @@ ${sh ? SHARED.map(([name, type]) => `var<workgroup> ${name}: array<${type}, ${Ma
 ${stripKernel(wgslLines(WGF), WGF, 'lineStep')}
 ${NI ? stripKernel(icSrc, WGF, 'icStep').replace(/\bvq\[/g, 'q[') : ''}
 ${stripKernel(wgslClusters(WGF, K), WGF, 'clusterStep')}
+${coop ? wgslCoop(WGF, K, coop, coopStop) : ''}
 @compute @workgroup_size(${WGF})
 fn main(@builtin(local_invocation_index) tid: u32) {
     ${copy('in')}
@@ -897,7 +1153,7 @@ fn main(@builtin(local_invocation_index) tid: u32) {
         ${bar}` : ''}
         ${NI ? `for (var b = 0u; b < ${NI}u; b += ${WGF}u) { if (b + tid < ${NI}u) { icStep(vec3<u32>(b + tid, 0u, 0u)); } }
         ${bar}` : ''}
-        for (var b = 0u; b < ${NC}u; b += ${WGF}u) { if (b + tid < ${NC}u) { clusterStep(vec3<u32>(b + tid, 0u, 0u)); } }
+        ${coop ? `for (var c = 0u; c < ${NC}u; c++) { clusterCoop(c, tid); }` : `for (var b = 0u; b < ${NC}u; b += ${WGF}u) { if (b + tid < ${NC}u) { clusterStep(vec3<u32>(b + tid, 0u, 0u)); } }`}
         ${bar}
     }
     ${copy('out')}
@@ -1318,6 +1574,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 配列パイプライン版の準備。create の中から呼ぶ（b = create が持っているバッファーと定数）
     async function createPipe(device, f, opt, b) {
+        if (f.ic?.ext?.some(e => e.kind === 14)) throw new Error('create: ATmega328P のある回路は、配列パイプライン版（opt.pipe）では未対応です');
+        analogGuard(f, 'createPipe');
         const { N, EP } = f, { dt, WG, KS, NC, cl, batchCap, align } = b;
         const S = GPUBufferUsage.STORAGE, SRC = GPUBufferUsage.COPY_SRC, DST = GPUBufferUsage.COPY_DST, C = GPUShaderStage.COMPUTE;
         if (f.EL) throw new Error('opt.pipe は配線素子のない回路（1 ネット 1 接点）だけに使えます');
@@ -1658,6 +1916,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // 論理だけを出来事で進める版を GPU に載せる。f = flatten の結果（配線素子のない回路）
     // opt: unitsPerNs（時刻の細かさ。既定 16）、maxEvents（1 窓の出来事の上限）、fifo（待ち行列の長さ）、copies（同じ回路を並べる数。規模の計測用）、windowNs（窓の長さの上限）
     async function createLogic(device, f, opt = {}) {
+        if (f.ic?.ext?.some(e => e.kind === 14)) throw new Error('createLogic: ATmega328P は未対応です');
+        analogGuard(f, 'createLogic');
         const U = opt.unitsPerNs ?? 16, M = opt.maxEvents ?? 8, Q = opt.fifo ?? 8, WG = opt.wg ?? 64, copies = opt.copies ?? 1, batchCap = opt.batchCap ?? 4096;
         const NI0 = f.ic?.NI ?? 0;
         if (!NI0) throw new Error('createLogic: IC のない回路です');
@@ -1803,7 +2063,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!global.navigator?.gpu) throw new Error('このブラウザは WebGPU に対応していません');
         const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
         if (!adapter) throw new Error('WebGPU のアダプターを取得できません');
+        // subgroups: DK 法の版（sim/dk.js）がポートの行列の消去に使う（無ければ使わない）
         const device = await adapter.requestDevice({
+            requiredFeatures: adapter.features.has('subgroups') ? ['subgroups'] : [],
             requiredLimits: { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
                 maxBufferSize: adapter.limits.maxBufferSize,
                 // まとめ版（opt.fused）は 1 つのシェーダーに 11 本のストレージバッファーと、最大 1024 スレッドのワークグループを使う
@@ -1848,10 +2110,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const lineElem = new Uint32Array(Math.max(1, EL) * 4), lineElemF = new Float32Array(lineElem.buffer);
         for (let e = 0; e < EL; e++) { lineElem[4 * e] = f.lineFrom[e]; lineElem[4 * e + 1] = f.lineTo[e]; lineElemF[4 * e + 2] = f.lineL[e]; lineElemF[4 * e + 3] = f.lineR[e]; }
         const part = new Uint32Array(Math.max(1, EP) * 8), partF = new Float32Array(part.buffer);
-        for (let p = 0; p < EP; p++) {
+        // 部品 1 個ぶんの 8 語を詰める（コンデンサは 容量 ÷ 刻み、電圧源は 1 ÷ 内部抵抗 と 1 刻みに進む周期の数、オペアンプは 1 ÷ 抵抗 と 4 本目の端子）
+        const packPart = (p) => {
             part[8 * p] = f.partType[p]; part[8 * p + 1] = f.partA[p]; part[8 * p + 2] = f.partB[p]; part[8 * p + 3] = f.partG[p];
             partF[8 * p + 4] = f.partP0[p]; partF[8 * p + 5] = f.partP1[p];
-        }
+            const t = f.partType[p];
+            if (t === TYPE.CAP) partF[8 * p + 4] = f.partP0[p] / dt;
+            else if (t === TYPE.VSRC) { partF[8 * p + 4] = 1 / f.partP0[p]; partF[8 * p + 6] = f.partP2[p]; partF[8 * p + 7] = f.partP3[p] * dt * 1e-9; }
+            else if (hasD(t)) { partF[8 * p + 4] = 1 / f.partP0[p]; partF[8 * p + 6] = f.partP2[p]; part[8 * p + 7] = f.partD[p]; }
+        };
+        for (let p = 0; p < EP; p++) packPart(p);
+        if (opt.pipe && f.partType.some(t => t >= TYPE.CAP)) throw new Error('create: アナログの素子のある回路は、配列パイプライン版（opt.pipe）では未対応です');
         const accLen = EP + NC + probes.length * batchCap;
         const inputWords = new Uint32Array(Math.max(1, Math.ceil(f.inputs / 32)));
 
@@ -1864,7 +2133,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const lineStateBuf = buf(new Float32Array(Math.max(1, 2 * EL)), S | SRC | DST);
         const adjBuf = buf(adj, S);
         const clBuf = buf(cl, S);
-        const partBuf = buf(part, S);
+        const partBuf = buf(part, S | DST);       // DST: setPart で定数を書き換える
         const accBuf = buf(new Float32Array(accLen), S | SRC | DST);
         const inputBuf = buf(inputWords, S | DST);
         const align = device.limits.minUniformBufferOffsetAlignment;
@@ -1910,9 +2179,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const NI = f.ic?.NI ?? 0;
             const WGF = Math.min(device.limits.maxComputeInvocationsPerWorkgroup, Math.max(32, 2 ** Math.ceil(Math.log2(Math.max(1, EL, NI, NC)))));
             const sh = { q: N, nodeInfo: N, part: 2 * Math.max(1, EP), cl: cl.length, icDef: NI ? f.ic.def.length : 1, icState: NI ? f.ic.stateLen : 1, lineAdj: adj.length };
+            // 協調版の塊: アナログの素子があり、塊が少ないとき（opt.coop = false で切る）。PMAX = 1 つの塊の部品の数の最大
+            let PMAX = 0;
+            for (let c = 0; c < NC; c++) PMAX = Math.max(PMAX, cl[4 * c + 3]);
+            const coop = opt.coop !== false && f.partType.some(t => t >= TYPE.CAP) && NC <= 64 ? Math.max(1, PMAX) : 0;
+            const coopBytes = coop ? 4 * (KS * KS + 9 * KS + 5 * coop + 4) : 0;
             const shBytes = 4 * (sh.q + 4 * sh.nodeInfo + 4 * sh.part + sh.cl + sh.icDef + sh.icState + sh.lineAdj);
-            const useShared = opt.fusedShared !== false && shBytes <= device.limits.maxComputeWorkgroupStorageSize;
-            const code = wgslFused({ WGF, EL, NI, NC, K: KS, icSrc: NI ? onlyKinds(wgslIc(WGF, NI, 'lumped'), f.ic.ext) : '', sh: useShared ? sh : null });
+            const useShared = opt.fusedShared !== false && shBytes + coopBytes <= device.limits.maxComputeWorkgroupStorageSize;
+            const code = wgslFused({ WGF, EL, NI, NC, K: KS, icSrc: NI ? onlyKinds(wgslIc(WGF, NI, 'lumped'), f.ic.ext) : '', sh: useShared ? sh : null, coop, coopStop: opt.coopStop });
             const ro = 'read-only-storage', rw = 'storage';
             const l0 = device.createBindGroupLayout({ entries: [
                 { binding: 0, visibility: C, buffer: { type: 'uniform' } }, { binding: 1, visibility: C, buffer: { type: ro } }] });
@@ -1925,7 +2199,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const [defBuf, stateBuf] = icPass ? icPass.buffers : [dummy(), dummy()];
             const g0 = device.createBindGroup({ layout: l0, entries: [{ binding: 0, resource: { buffer: runBuf } }, { binding: 1, resource: { buffer: ticksBuf } }] });
             const g1 = group(l1, [qBuf, nodeBuf, lineElemBuf, lineStateBuf, adjBuf, clBuf, partBuf, accBuf, inputBuf, defBuf, stateBuf]);
-            fused = { WGF, shared: useShared ? shBytes : 0, pipeline, runBuf, ticksBuf, g0, g1, packed: new Uint32Array(batchCap * TICK_BYTES / 4), buffers: [runBuf, ticksBuf] };
+            fused = { WGF, coop, shared: useShared ? shBytes : 0, pipeline, runBuf, ticksBuf, g0, g1, packed: new Uint32Array(batchCap * TICK_BYTES / 4), buffers: [runBuf, ticksBuf] };
         }
 
         const rbBytes = (N + EL + accLen) * 4;
@@ -1939,7 +2213,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const t0 = performance.now();
             const nWin = pl ? Math.max(1, Math.min(pl.maxWin, Math.ceil(n / pl.W))) : 0;
             if (pl) n = nWin * pl.W;        // 窓の単位に切り上げる（進めた刻み数は結果の ticks に入る）
-            for (let k = 0; k < n; k++) tf[k * align / 4 + 9] = scaleAt(tick + k);
+            for (let k = 0; k < n; k++) { tf[k * align / 4 + 9] = scaleAt(tick + k); tu[k * align / 4 + 7] = (tick + k) >>> 0; }
             lastScale = scaleAt(tick + n - 1);
             const enc = device.createCommandEncoder();
             if (EL) enc.clearBuffer(lineStateBuf, EL * 4, EL * 4);
@@ -2001,6 +2275,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (on) inputWords[index >> 5] |= 1 << (index & 31); else inputWords[index >> 5] &= ~(1 << (index & 31));
             device.queue.writeBuffer(inputBuf, 0, inputWords);
         }
+        // 部品の定数を、走らせたまま変える（可変抵抗のつまみ、発生器の周波数や振幅）。k = 回路の素子の番号、vals = [p0, p1, p2, p3]（flatten と同じ意味。抵抗は [抵抗 kΩ]）
+        function setPart(k, vals) {
+            const p = f.partIndex.indexOf(k);
+            if (p < 0) return false;
+            [f.partP0[p], f.partP1[p], f.partP2[p], f.partP3[p]] = [vals[0] ?? f.partP0[p], vals[1] ?? f.partP1[p], vals[2] ?? f.partP2[p], vals[3] ?? f.partP3[p]];
+            packPart(p);
+            device.queue.writeBuffer(partBuf, p * 32, part, p * 8, 8);
+            return true;
+        }
+        // 直流の動作点から始める（アナログの基板）。コンデンサだけ刻みを k 倍に見せ（容量 ÷ (k × 刻み)）、発生器の交流を止めて ticks 刻み回す。
+        // 結合や電源のコンデンサ（時定数 100 ms 級）が、画面の 1 秒に回路の 10 ms では 1 分近く充電され続け、波形が上下に流れたため。
+        // 終わったら定数を元に戻す。刻みの通し番号は進む（発生器の位相が変わるだけ）
+        // k の既定 = コンデンサの見かけの刻みが 1 ms になる倍率（48 kHz の刻みで 500 倍 = 10 ms にすると、ニュートン法が壊れた）
+        async function settle(ticks = 1000, k = Math.max(1, 1e6 / dt)) {
+            if (!f.partType.some(t => t === TYPE.CAP)) return 0;
+            for (let p = 0; p < EP; p++) {
+                if (f.partType[p] === TYPE.CAP) partF[8 * p + 4] = f.partP0[p] / (dt * k);
+                else if (f.partType[p] === TYPE.VSRC) partF[8 * p + 6] = 0;
+            }
+            device.queue.writeBuffer(partBuf, 0, part);
+            for (let done = 0; done < ticks; done += 1024) await runBatch(Math.min(1024, ticks - done), { read: false });
+            for (let p = 0; p < EP; p++) packPart(p);
+            device.queue.writeBuffer(partBuf, 0, part);
+            return ticks;
+        }
         function setAllInputs(fn) {     // fn(index) → 押しているか
             inputWords.fill(0);
             for (let i = 0; i < f.inputs; i++) if (fn(i)) inputWords[i >> 5] |= 1 << (i & 31);
@@ -2012,10 +2311,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const buffers = [qBuf, nodeBuf, lineElemBuf, lineStateBuf, adjBuf, clBuf, partBuf, accBuf, inputBuf, tickBuf, ...(icPass?.buffers ?? []), ...(fused?.buffers ?? [])];
         const destroy = () => { buffers.forEach(b => b.destroy()); freeReadbacks.forEach(b => b.destroy()); };
         const vramBytes = buffers.reduce((s, b) => s + b.size, 0);
-        return { N, EL, EP, NC, withParts, maxNodes, WG, K: KS, batchCap, dt, vramBytes, fused: fused ? fused.WGF : 0, fusedShared: fused?.shared ?? 0, pipe: pl ? pl.W : 0,
+        return { N, EL, EP, NC, withParts, maxNodes, WG, K: KS, batchCap, dt, vramBytes, fused: fused ? fused.WGF : 0, coop: fused?.coop ?? 0, fusedShared: fused?.shared ?? 0, pipe: pl ? pl.W : 0,
             readIcState: async (full = false) => icPass ? icPass.read(full) : null, icExt: f.ic?.ext ?? [],
             writeIcState: (off, data) => { if (icPass) icPass.write(off, data); },
-            get tick() { return tick; }, runBatch, setInput, setAllInputs, voltage, destroy };
+            get tick() { return tick; }, runBatch, setInput, setAllInputs, setPart, settle, voltage, destroy };
     }
 
 
@@ -2126,6 +2425,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 素子ごとに解く版を GPU に載せる。使い方は create と同じ
     async function createLocal(device, f, opt = {}) {
+        analogGuard(f, 'createLocal');
         const dt = opt.dt, WG = opt.wg ?? 64, batchCap = opt.batchCap ?? 1024;
         const probes = opt.probes ?? [];
         const { N, EL, EP } = f, E = EL + EP;
@@ -2617,6 +2917,7 @@ ${K === 3 && dbg === 'fast' ? `        // 接点 3 個までの専用の式（3�
     // opt.sub = 1 回のディスパッチで進める刻み数（シェーダーの中で回す。gpudaw と同じ形）。すべての配線の遅延が sub 刻み以上であること。
     // runBatch(n) の n は刻み数（sub の倍数に切り上げる）
     async function createWave(device, f, opt = {}) {
+        analogGuard(f, 'createWave');
         const dt = opt.dt, WG = opt.wg ?? 64, K = opt.K ?? 8, batchCap = opt.batchCap ?? 1024;
         const maxIt = opt.maxIt ?? 30, stepTol = opt.stepTol ?? 1e-5, maxStep = opt.maxStep ?? 0.5;
         const probes = opt.probes ?? [];
@@ -2917,6 +3218,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // デバイス = 関数の版を GPU に載せる。f は flattenWave / tileWave の結果。
     // opt.leadC [pF]: 部品の足 1 本の容量（足の通しやすさ y = leadC / dt）。opt.leadY を指定すればそれを使う
     async function createPort(device, f, opt = {}) {
+        analogGuard(f, 'createPort');
         const dt = opt.dt, WG = opt.wg ?? 64, batchCap = opt.batchCap ?? 1024;
         const leadY = opt.leadY ?? (opt.leadC ?? 1) / dt;
         const damp = opt.damp ?? 0;      // 部品が送り出す波をなまらせる割合（0 = なまらせない）

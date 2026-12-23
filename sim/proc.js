@@ -1358,6 +1358,7 @@ ${B.M.sym ? main88(B, o) : mainZ80(B, o)}`; };
     }
 
     async function createProc(device, f, opt = {}) {
+        if (f.partType.some(t => t >= 6)) throw new Error('createProc: コンデンサ・電圧源・オペアンプのある回路は未対応です');
         const tm0 = performance.now();
         const B = build(f, opt), M = B.M;
         const tm1 = performance.now();

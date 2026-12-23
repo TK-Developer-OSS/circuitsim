@@ -55,7 +55,7 @@
             else if (fp.ref === 'J6') { to('CFCARD', 'CF カードのモデル。+5V は別の足で入れる'); fp.pads.push({ num: 'VCC', net: '/VDD', func: 'VCC' }); }
             else if (fp.value === 'BSS138') { to('2N7000', '2N7000 のモデルで代える'); fp.lib = 'Package_TO_SOT_THT:TO-92_Inline'; }
             const lib = fp.lib.split(':')[1] ?? fp.lib;
-            if (M[fp.value] || /^(R_|LED_|SW_|TO-92)/.test(lib)) fps.push(fp); else dropped.push(`${fp.ref} ${fp.value}`);
+            if (PacketSim.modelOf(fp.value) || /^(R_|LED_|SW_|TO-92)/.test(lib)) fps.push(fp); else dropped.push(`${fp.ref} ${fp.value}`);
         }
         return { pcb: { footprints: fps, tracks: [], vias: [], zones: [] }, subst, dropped };
     }

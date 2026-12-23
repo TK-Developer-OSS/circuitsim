@@ -323,6 +323,7 @@ ${ARRAYS.map(([n, ty, w]) => `    for (var j = i; j < ${o.size[n]}u; j += NT) { 
 
     // f = SimEngine.flatten の結果。opt: { dt = 1 [ns], initV = 接点の始めの電圧, chunk = 1 回のディスパッチの刻み数 }
     async function createTensor(device, f, opt = {}) {
+        if (f.partType.some(t => t >= 6)) throw new Error('createTensor: コンデンサ・電圧源・オペアンプのある回路は未対応です');
         const COPIES = opt.copies ?? 1;
         const dt = opt.dt ?? 1, N = f.N, EP = f.EP, NI = f.ic?.NI ?? 0, def = f.ic?.def;
         if (f.EL) throw new Error('createTensor: 配線素子のある回路には未対応です');

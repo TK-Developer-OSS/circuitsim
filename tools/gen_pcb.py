@@ -217,7 +217,91 @@ FOOTPRINTS["DIP20"] = _dip(20, 7.62)        # 74HC573
 FOOTPRINTS["DIP28"] = _dip(28, 15.24)       # ROM（28C256）、RAM（62256）
 FOOTPRINTS["DIP40"] = _dip(40, 15.24)       # Z80
 FOOTPRINTS["DIP16"] = _dip(16, 7.62)        # 74HC138
-FOOTPRINTS["DIP8"] = _dip(8, 7.62)          # PIC、SD カード（代用）
+FOOTPRINTS["DIP8"] = _dip(8, 7.62)          # PIC、SD カード（代用）、オペアンプ（4558 など）
+
+# ---------------------------------------------------------------- アナログの部品と端子（エフェクターの基板用）
+# C・CP・D は KiCad の標準ライブラリと同じ寸法。可変抵抗とジャックは、足を 2.54 mm の格子に乗せた、このプロジェクトだけの形
+# （シミュレータは名前の先頭で見分ける: Potentiometer… = 可変抵抗、…Conn… = コネクタ）
+FOOTPRINTS["C"] = {
+    "lib": "Capacitor_THT:C_Disc_D5.0mm_W2.5mm_P5.00mm",
+    "descr": "C, Disc series, Radial, pin pitch=5.00mm, diameter*width=5*2.5mm^2",
+    "model": "Capacitor_THT.3dshapes/C_Disc_D5.0mm_W2.5mm_P5.00mm.step",
+    "pads": [("1", "circle", 0, 0, 1.6, 1.6, 0.8), ("2", "circle", 5.0, 0, 1.6, 1.6, 0.8)],
+    "ref": (2.5, -2.5), "val": (2.5, 2.5),
+    "graphics": [
+        ("F.SilkS", "rect", (-0.12, -1.37, 5.12, 1.37)),
+        ("F.Fab", "rect", (0, -1.25, 5.0, 1.25)),
+        ("F.CrtYd", "rect", (-1.05, -1.5, 6.05, 1.5)),
+    ],
+}
+FOOTPRINTS["CP"] = {
+    "lib": "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm",
+    "descr": "CP, Radial series, Radial, pin pitch=2.50mm, diameter=6.3mm, Electrolytic Capacitor",
+    "model": "Capacitor_THT.3dshapes/CP_Radial_D6.3mm_P2.50mm.step",
+    "pads": [("1", "rect", 0, 0, 1.6, 1.6, 0.8), ("2", "circle", 2.5, 0, 1.6, 1.6, 0.8)],
+    "ref": (1.25, -4.4), "val": (1.25, 4.4),
+    "graphics": [
+        ("F.SilkS", "circle", (1.25, 0, 3.27)),
+        ("F.SilkS", "line", (-1.8, -1.8, -1.2, -1.8)),
+        ("F.SilkS", "line", (-1.5, -2.1, -1.5, -1.5)),
+        ("F.Fab", "circle", (1.25, 0, 3.15)),
+        ("F.CrtYd", "circle", (1.25, 0, 3.4)),
+    ],
+}
+FOOTPRINTS["D"] = {
+    "lib": "Diode_THT:D_DO-35_SOD27_P7.62mm_Horizontal",
+    "descr": "Diode, DO-35_SOD27 series, Axial, Horizontal, pin pitch=7.62mm",
+    "model": "Diode_THT.3dshapes/D_DO-35_SOD27_P7.62mm_Horizontal.step",
+    "pads": [("1", "rect", 0, 0, 1.6, 1.6, 0.8), ("2", "oval", 7.62, 0, 1.6, 1.6, 0.8)],
+    "ref": (3.81, -2.12), "val": (3.81, 2.12),
+    "graphics": [
+        ("F.SilkS", "rect", (1.69, -1.12, 5.93, 1.12)),
+        ("F.SilkS", "line", (2.29, -1.12, 2.29, 1.12)),         # カソードの帯
+        ("F.Fab", "rect", (1.81, -1.0, 5.81, 1.0)),
+        ("F.CrtYd", "rect", (-1.05, -1.25, 8.67, 1.25)),
+    ],
+}
+FOOTPRINTS["POT"] = {
+    # 9 mm 角の縦型の可変抵抗（アルプスの RK09K の形）。足 1・2（つまみ）・3 が手前に一列、本体は奥
+    "lib": "CircuitSim:Potentiometer_RK09K_1x03_P2.54mm_Vertical",
+    "descr": "Potentiometer, 9mm, vertical, 3 pins in a row (2.54mm pitch)",
+    "model": "",
+    "pads": [("1", "rect", 0, 0, 1.8, 1.8, 1.0), ("2", "circle", 2.54, 0, 1.8, 1.8, 1.0), ("3", "circle", 5.08, 0, 1.8, 1.8, 1.0)],
+    "ref": (2.54, -12.5), "val": (2.54, 3.0),
+    "graphics": [
+        ("F.SilkS", "rect", (-2.0, -11.0, 7.08, -1.5)),
+        ("F.SilkS", "circle", (2.54, -6.25, 3.0)),
+        ("F.Fab", "rect", (-1.96, -10.9, 7.04, -1.6)),
+        ("F.CrtYd", "rect", (-2.3, -11.3, 7.4, 1.2)),
+    ],
+}
+FOOTPRINTS["JACK"] = {
+    # 6.35 mm（標準）のモノラルのフォーンジャック。T = 先（信号）、S = 胴（GND）。本体（差し込み口が左）は足の上
+    "lib": "CircuitSim:Connector_Jack_6.35mm_Mono_P5.08mm",
+    "descr": "6.35mm (1/4in) mono phone jack, T and S pins",
+    "model": "",
+    "pads": [("T", "circle", 0, 0, 2.4, 2.4, 1.3), ("S", "circle", 0, 7.62, 2.4, 2.4, 1.3)],
+    "ref": (4.0, -6.5), "val": (4.0, 13.0),
+    "graphics": [
+        ("F.SilkS", "rect", (-3.0, -4.5, 11.0, 12.0)),
+        ("F.SilkS", "rect", (-6.0, 1.0, -3.0, 6.6)),
+        ("F.Fab", "rect", (-2.9, -4.4, 10.9, 11.9)),
+        ("F.CrtYd", "rect", (-6.3, -4.8, 11.3, 12.3)),
+    ],
+}
+FOOTPRINTS["DCJACK"] = {
+    # 2.1 mm の DC ジャック。1 = 中心のピン、2 = 外側（スリーブ）。エフェクターの決まり（中心がマイナス）は基板の側でつなぐ
+    "lib": "CircuitSim:Connector_BarrelJack_2.1mm_P6.35mm",
+    "descr": "DC barrel jack 2.1mm, center pin and sleeve",
+    "model": "",
+    "pads": [("1", "rect", 0, 0, 2.6, 2.6, 1.4), ("2", "circle", 6.35, 0, 2.6, 2.6, 1.4)],
+    "ref": (3.2, -8.0), "val": (3.2, 4.0),
+    "graphics": [
+        ("F.SilkS", "rect", (-2.5, -13.5, 8.85, -2.0)),
+        ("F.Fab", "rect", (-2.4, -13.4, 8.75, -2.1)),
+        ("F.CrtYd", "rect", (-2.8, -13.8, 9.15, 1.6)),
+    ],
+}
 
 # (参照, 種類, 値, x, y, 回転, {パッド番号: ネット}, {パッド番号: pinfunction})
 PARTS = [

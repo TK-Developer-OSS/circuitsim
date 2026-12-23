@@ -5,6 +5,19 @@
   python tools/gen_dff.py 74ls00    74LS00 を 3 個使った D-FF（dff_74ls00.kicad_pcb）
   python tools/gen_dff.py alu       1 ゲートの IC（74LVC1G 系）32 個で組んだ 2 ビットの ALU（alu_1g.kicad_pcb）
   python tools/gen_dff.py z80       Z80 + ROM + RAM + 74HC00 / 74HC32 / 74HC573 のマイコン（z80_led.kicad_pcb）
+  python tools/gen_dff.py od        オペアンプ（4558）1 個のオーバードライブ。9 V の DC ジャック、入出力のフォーンジャック（od_4558.kicad_pcb）
+
+--- オーバードライブ（od） ---
+非反転増幅の帰還に、向きをそろえないダイオード（片側 1 本、反対側 2 本）を入れて歪ませる形。1970 年代末のコンパクトなエフェクターで知られた回路の考え方を、部品を減らして組み直したもの。
+  電源: DC ジャック（中心がマイナス = エフェクターの決まり。1 番 = GND、2 番 = +9 V）→ 逆接続の保護の 1N4001 → V9。100 µF と 0.1 µF。
+  基準: V9 を 10 kΩ と 10 kΩ で分けた VB（4.5 V）。10 µF で落ち着かせる。
+  入力: IN（入力のジャックの先）→ 1 MΩ で GND（つないだときの音を抑える）→ 47 nF → 増幅段の + 入力（1 MΩ で VB）。
+  増幅段（4558 の A）: 帰還 = 出力 → 10 kΩ → DRIVE（A500k の可変抵抗。1 番と 2 番の間を使う）→ − 入力。帰還に 100 pF と、ダイオード（1S1588: 出力 → − 入力に 1 本、− 入力 → 出力に 2 本直列）。
+    − 入力 → 4.7 kΩ → 47 nF → VB（低い音の利得を下げる）。利得は 1 + (10 kΩ + DRIVE) ÷ 4.7 kΩ（ダイオードが開くまで）。
+  音色: 出力 → 10 kΩ → TONE、10 nF で GND（約 1.6 kHz の低域通過）。
+  音量: LEVEL（A10k）。1 番 = VB、3 番 = TONE、つまみ → 4558 の B（ボルテージフォロワ）。どちらも直流は 4.5 V なので、間にコンデンサは要らない。
+  出力: フォロワ → 1 µF → OUT（出力のジャックの先）、100 kΩ で GND。電源の LED（4.7 kΩ）。
+  踏んで切り替えるスイッチ（バイパス）は無い（いつも効いている）。
 
 --- Z80 マイコン ---
 Z80（DIP40）、ROM 28C256（0000〜7FFF）、RAM 62256（8000〜FFFF）、出力ポート 74HC573（LED 8 個）、8 MHz の発振器、RESET のボタン。
@@ -66,13 +79,13 @@ import gen_pcb as g
 
 ROOT = Path(__file__).resolve().parent.parent
 KIND = sys.argv[1].lower() if len(sys.argv) > 1 else "2n7000"
-if KIND not in ("2n7000", "74ls00", "alu", "z80", "tizix"):
-    raise SystemExit("使い方: python tools/gen_dff.py [2n7000 | 74ls00 | alu | z80 | tizix]")
-NAME = {"alu": "alu_1g", "z80": "z80_led", "tizix": "z80_tizix"}.get(KIND, f"dff_{KIND}")
+if KIND not in ("2n7000", "74ls00", "alu", "z80", "tizix", "od"):
+    raise SystemExit("使い方: python tools/gen_dff.py [2n7000 | 74ls00 | alu | z80 | tizix | od]")
+NAME = {"alu": "alu_1g", "z80": "z80_led", "tizix": "z80_tizix", "od": "od_4558"}.get(KIND, f"dff_{KIND}")
 OUT = ROOT / f"{NAME}.kicad_pcb"
-TITLE = {"alu": "2-bit ALU (74LVC1G gates)", "z80": "Z80 microcomputer (LED port)", "tizix": "Z80 board for tizix (FT245RL console, SD card)"}.get(KIND, "D flip-flop")
-SIZE = {"alu": (200.0, 130.0), "z80": (200.0, 130.0), "tizix": (270.0, 170.0)}.get(KIND, (100.0, 100.0))     # 基板の大きさ [mm]
-GND_BY_ZONE = KIND in ("alu", "z80", "tizix")    # GND は配線を引かず、裏面のベタだけでつなぐ
+TITLE = {"od": "Overdrive (4558, asymmetric diode clipping, 9 V)", "alu": "2-bit ALU (74LVC1G gates)", "z80": "Z80 microcomputer (LED port)", "tizix": "Z80 board for tizix (FT245RL console, SD card)"}.get(KIND, "D flip-flop")
+SIZE = {"od": (100.0, 80.0), "alu": (200.0, 130.0), "z80": (200.0, 130.0), "tizix": (270.0, 170.0)}.get(KIND, (100.0, 100.0))     # 基板の大きさ [mm]
+GND_BY_ZONE = KIND in ("alu", "z80", "tizix", "od")    # GND は配線を引かず、裏面のベタだけでつなぐ
 
 GRID = 1.27
 X0, Y0 = 100.0, 90.0                    # 格子の原点 = 基板の左上
@@ -278,6 +291,44 @@ elif KIND == "tizix":
              "/MOSI", "/SDCS", "/SCK", "/MISO", "/ROMCS", "/RAMCS", "/IO0", "/IO1", "/IO8", "/INT", "/M1",
              "/MREQ", "/IORQ", "/RD", "/WR", *D, *A]
 
+elif KIND == "od":
+    NETS = ["", "/GND", "/V9RAW", "/V9", "/VB", "/IN", "/NP", "/NM", "/NF", "/NG", "/OD", "/DX",
+            "/TONE", "/LV", "/BUF", "/OUT", "/LED_A"]
+    two = {"1": "1", "2": "2"}
+    # 電源（上の段）
+    add("J", "DCJACK", "DC_9V", (6, 12), 0, {"1": "/GND", "2": "/V9RAW"}, two)
+    add("D", "D", "1N4001", (16, 10), 0, {"1": "/V9", "2": "/V9RAW"}, {"1": "K", "2": "A"})
+    add("C", "CP", "100u", (28, 10), 0, {"1": "/V9", "2": "/GND"}, two)
+    add("C", "C", "100n", (34, 10), 0, {"1": "/V9", "2": "/GND"}, two)
+    add("R", "R", "10k", (42, 10), 0, {"1": "/V9", "2": "/VB"})
+    add("R", "R", "10k", (52, 10), 0, {"1": "/VB", "2": "/GND"})
+    add("C", "CP", "10u", (62, 10), 0, {"1": "/VB", "2": "/GND"}, two)
+    add("R", "R", "4.7k", (66, 4), 0, {"1": "/V9", "2": "/LED_A"})
+    add("D", "LED5", "LED_PWR", (72, 10), 0, {"1": "/GND", "2": "/LED_A"}, {"1": "K", "2": "A"})
+    # 入力と増幅段（中の段）
+    add("J", "JACK", "IN", (8, 30), 0, {"T": "/IN", "S": "/GND"}, {"T": "T", "S": "S"})
+    add("R", "R", "1M", (19, 40), 90, {"1": "/IN", "2": "/GND"})
+    add("C", "C", "47n", (18, 28), 0, {"1": "/IN", "2": "/NP"}, two)
+    add("R", "R", "1M", (26, 34), 0, {"1": "/NP", "2": "/VB"})
+    add("U", "DIP8", "TA75558P", (38, 26), 0, {"1": "/OD", "2": "/NM", "3": "/NP", "4": "/GND", "5": "/LV", "6": "/BUF", "7": "/BUF", "8": "/V9"},
+        {str(k): str(k) for k in range(1, 9)})
+    # 帰還（下の段）
+    add("R", "R", "10k", (28, 46), 0, {"1": "/OD", "2": "/NF"})
+    add("RV", "POT", "A500k", (40, 58), 0, {"1": "/NF", "2": "/NM", "3": "/NM"}, {"1": "1", "2": "2", "3": "3"})
+    add("C", "C", "100p", (28, 52), 0, {"1": "/OD", "2": "/NM"}, two)
+    add("D", "D", "1S1588", (48, 40), 0, {"1": "/NM", "2": "/OD"}, {"1": "K", "2": "A"})
+    add("D", "D", "1S1588", (48, 46), 0, {"1": "/DX", "2": "/NM"}, {"1": "K", "2": "A"})
+    add("D", "D", "1S1588", (48, 52), 0, {"1": "/OD", "2": "/DX"}, {"1": "K", "2": "A"})
+    add("R", "R", "4.7k", (12, 52), 0, {"1": "/NM", "2": "/NG"})
+    add("C", "C", "47n", (12, 58), 0, {"1": "/NG", "2": "/VB"}, two)
+    # 音色・音量・出力（右）
+    add("R", "R", "10k", (54, 26), 0, {"1": "/OD", "2": "/TONE"})
+    add("C", "C", "10n", (56, 32), 0, {"1": "/TONE", "2": "/GND"}, two)
+    add("RV", "POT", "A10k", (58, 58), 0, {"1": "/VB", "2": "/LV", "3": "/TONE"}, {"1": "1", "2": "2", "3": "3"})
+    add("C", "CP", "1u", (60, 44), 0, {"1": "/BUF", "2": "/OUT"}, two)
+    add("R", "R", "100k", (66, 52), 90, {"1": "/OUT", "2": "/GND"})
+    add("J", "JACK", "OUT", (68, 30), 0, {"T": "/OUT", "S": "/GND"}, {"T": "T", "S": "S"})
+    ORDER = ["/V9RAW", "/V9", "/VB", "/LED_A", "/IN", "/NP", "/NM", "/OD", "/NF", "/NG", "/DX", "/TONE", "/LV", "/BUF", "/OUT"]
 else:   # Z80 マイコン
     A = [f"/A{i}" for i in range(16)]
     D = [f"/D{i}" for i in range(8)]
@@ -459,6 +510,9 @@ class RouteFailed(Exception):
         self.net = net
 
 
+NET_ID_LOCAL = set(NETS)
+
+
 def route_all(order, tries=60):
     """電源 → order の順に配線する。途中で行き詰まったら、そのネットを先頭に回して最初からやり直す（tries 回まで）"""
     order = list(order)
@@ -471,7 +525,8 @@ def route_all(order, tries=60):
         try:
             if not GND_BY_ZONE:
                 route_net("/GND", layers=(0,))
-            route_net("/VDD")
+            if "/VDD" in NET_ID_LOCAL:
+                route_net("/VDD")      # 電源（9 V の基板は /VDD が無く、電源のネットは order に入れる）
             for net in order:
                 route_net(net)
             return t
