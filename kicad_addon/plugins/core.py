@@ -204,6 +204,7 @@ def unknown_parts(info, catalog):
     aliases = [(re.compile(a), k) for a, k in m.get('aliases', [])]
     s74 = m.get('series74') or {}
     s74re = re.compile(s74['re']) if s74.get('re') else None
+    s4000 = [re.compile(x) for x in m.get('series4000', [])]
 
     def model_of(value):
         if value in models:
@@ -214,6 +215,10 @@ def unknown_parts(info, catalog):
         for rx, k in aliases:
             if rx.search(v):
                 return k
+        for rx in s4000:
+            m4 = rx.search(v)
+            if m4 and m4.group(1) in models:
+                return m4.group(1)
         mm = s74re.match(v) if s74re else None
         if mm and mm.group(1) in s74.get('families', []):
             for f in [mm.group(1), *[x for x in s74.get('near', []) if x != mm.group(1)]]:

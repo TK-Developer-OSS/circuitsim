@@ -28,6 +28,7 @@ You can create one with **プロジェクトを保存** (Save project) in the ap
 |---|---|
 | `title`, `sub`, `note` | Text in the left panel |
 | `outputs`, `outputLabels` | Nets shown as voltage boxes, and their display names. Write net names without the leading `/`. |
+| `on` | Switches that start closed |
 | `toggle` | Switches that flip on each click. Other switches close only while held. |
 | `keys` | Keyboard key for each switch |
 | `keyToggle` | `true`: the keys of `toggle` switches flip on each press |
@@ -37,6 +38,8 @@ You can create one with **プロジェクトを保存** (Save project) in the ap
 | `pots`, `potLabels` | Knob positions from 0 to 1, and knob names |
 | `scope` | Oscilloscope setup: `ch`, `vdiv` (V/div), `ac`, `tdiv` (ns/div) |
 | `prepare` | `"analog"` selects the analog engine |
+| `mixed` | `true`: board with discrete parts. Runs in real time from power-on, with the step in `tickNs`. |
+| `supply` | Highest supply voltage, used for the colours |
 | `tickNs`, `solveMaxNs` | Fixed step, and the largest step allowed, in ns |
 | `noSkip` | `true`: never skip time when the GPU falls behind. Needed for circuits with a clock. |
 | `waveMaxNs`, `groundPlane`, `supplyR`, `vthMismatch`, `K`, `maxStep` | Solver tuning. See `CIRCUITS.md` (Japanese). |
@@ -47,7 +50,7 @@ An instrument looks like this:
 { "ref": "VIN", "kind": "sine", "at": "J2", "plus": "T", "minus": "S", "freq": 440, "amp": 0.1, "r": 1, "label": "Generator" }
 ```
 
-`kind` is `dc` or `sine`, `at` is the connector, `plus` and `minus` are its pins, `dc` and `amp` are in volts, and `r` is the internal resistance in kΩ.
+`kind` is `dc` or `sine`, `at` is the connector, `plus` and `minus` are its pins, `dc` and `amp` are in volts, and `r` is the internal resistance in kΩ. A DC supply can use `net` (and `netMinus`) instead of `plus` and `minus`.
 
 ## Written by the add-on
 

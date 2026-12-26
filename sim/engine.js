@@ -26,13 +26,16 @@
     //   6 コンデンサ（a, b。p0 = 容量 [pF]）、7 電圧源（a = +、b = −。p0 = 内部抵抗 [kΩ]、p1 = 直流 [V]、p2 = 正弦波の振幅 [V]、p3 = 周波数 [Hz]）
     //   8 オペアンプの入力段（a = 中の接点、b = V−、g = +入力、d = −入力。p0 = 出力抵抗 Ro [kΩ]、p1 = gm [mA/V]、p2 = 頭打ちの電流 [mA]）
     //   9 オペアンプの出力段（a = 出力、b = V+、g = 中の接点、d = V−。p0 = 出力抵抗 [kΩ]、p1 = V+ からの電圧の落ち、p2 = V− からの電圧の落ち）
-    const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5, CAP: 6, VSRC: 7, OPGM: 8, OPOUT: 9 };
-    const hasGate = (t) => t === TYPE.NMOS || t === TYPE.OPGM || t === TYPE.OPOUT;       // g をつながった接点として扱う種類
+    //   10 バイポーラトランジスタのコレクタ → エミッタの電流（g = ベース。p0 = 飽和電流、p1 = kT/q、p2 = +1 NPN / −1 PNP）、11 P チャネル MOSFET（p0 = しきい値の大きさ、p1 = 導通係数）
+    //   12 IC の中身が開け閉めする接点（リレー、アナログスイッチ。p0 = 抵抗、p1 = IC の番号、p2 = ビット）。DK 法の版だけが扱う
+    const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5, CAP: 6, VSRC: 7, OPGM: 8, OPOUT: 9, BJT: 10, PMOS: 11, CONTACT: 12 };
+    const hasGate = (t) => t === TYPE.NMOS || t === TYPE.OPGM || t === TYPE.OPOUT || t === TYPE.BJT || t === TYPE.PMOS;       // g をつながった接点として扱う種類
     const hasD = (t) => t === TYPE.OPGM || t === TYPE.OPOUT;                            // 4 本目の端子 d を持つ種類
     // アナログの素子のある回路は、create（集中定数）だけで動かす。ほかの版では理由つきで止める
     function analogGuard(f, who) {
         if (f.partType.some(t => t >= TYPE.CAP)) throw new Error(`${who}: コンデンサ・電圧源・オペアンプのある回路は未対応です（集中定数の版で動かしてください）`);
     }
+    const LOGIC = global.SimLogic;      // 74 / 4000 の状態機械（sim/logic_db.js。先に読み込んでおく）
     const NONE = 0xffffffff;
     const FIXED = 0xff;             // クラスタ内の番号の代わりに入れる「電圧固定のノード」の印
     const ROW_GROUPS = 32768;       // dispatch の 1 行のワークグループ数（これを超えたら 2 次元にする）
@@ -62,9 +65,10 @@
             if (e.type === TYPE.NMOS) { f.partP0[i] = e.vth; f.partP1[i] = e.k; }
             else if (e.type === TYPE.DIODE) { f.partP0[i] = e.is; f.partP1[i] = e.nvt; }
             else if (e.type >= TYPE.CAP) { [f.partP0[i], f.partP1[i], f.partP2[i], f.partP3[i]] = [...e.p, 0, 0, 0, 0]; f.partD[i] = e.d ?? 0; }
-            else f.partP0[i] = e.r;
+            else { f.partP0[i] = e.r; if (e.nc) f.partP1[i] = 1; }       // スイッチの nc = 1: 離している間につながる側
         });
         f.ic = flattenIcs(circuit, parts);
+        f.xfer = parts.map((k) => circuit.elements[k].xfer ?? null);       // フォトカプラ: LED の電流に比例した電流 [流れ出す接点, 流れ込む接点, 倍率]
         return f;
     }
 
@@ -86,7 +90,7 @@
     //   端子の役割 4 = 入力と出力を兼ねる足（データバス）。ビット番号 = 出力のビット | 入力のビット << 8
     //   定数 24 個: tpd, slew, vth, hyst, gH, dropH, gL, dropL, gIn, vInOpen, iccH, iccL, vMin, vSpan, tauRef, IC の番号,
     //              出力が両方向か（1 / 0）, 入力の保護ダイオードの通しやすさ（0 なら無し）,
-    //              [整数] IC の種類, 種類ごとの状態の位置, 表の番地のマスク, [小数] 種類ごとの定数（発振器の半周期 ns）, -, -
+    //              [整数] IC の種類, 種類ごとの状態の位置, 表の番地のマスク, [小数] 種類ごとの定数（発振器の半周期 ns）, 出力が引き込むだけか（オープンコレクタ）, しきい値 ÷ 電源の電圧（0 なら定数のしきい値）
     //   状態（別のバッファ）: (初期化済みの印, 電源, GND, 入力のビット列, 出力のビット列, 出力の有効のビット列,
     //                        出力ごとに (切り替え待ちの時間, なまらせた出力 0〜1, 今回の遅延のゆらぎ, 前の切り替えからの時間), 種類ごとの状態)。初期化済みの印は刻みの通し番号を兼ねる
     //
@@ -99,7 +103,8 @@
     function onlyKinds(src, ext) {
         const strip = (tag) => { src = src.replace(new RegExp(`// <${tag}>[\\s\\S]*?// </${tag}>`, 'g'), ''); };
         if (!ext.some(e => e.kind === 5)) strip('z80');
-        if (!ext.some(e => e.kind >= 6 && e.kind !== 14)) strip('dev');
+        if (!ext.some(e => e.kind >= 6 && e.kind < 14)) strip('dev');
+        src = src.replace('// <seq>', () => LOGIC?.wgsl(ext.filter(e => e.kind === 15).map(e => e.variant)) ?? '');
         if (!ext.some(e => e.kind === 14)) strip('avr');
         if (!ext.some(e => e.kind === 11)) strip('i88');
         return src;
@@ -136,11 +141,11 @@
             for (const p of ic.pins) { def[pos++] = p.node ?? NONE; def[pos++] = p.role; def[pos++] = p.bit; def[pos++] = p.elem >= 0 ? partOf.get(p.elem) : NONE; }
             def[h + 4] = pos;
             defF.set([e.tpd, e.slew, e.vth, e.hyst, 1 / e.rHigh, e.dropHigh, 1 / e.rLow, e.dropLow, 1 / e.rIn, e.vInOpen, e.iccH, e.iccL, e.vMin, e.vSpan, e.tauRef, i,
-                e.bidir ? 1 : 0, e.rClamp ? 1 / e.rClamp : 0, 0, 0, 0, ic.param ?? 0, 0, 0], pos);
+                e.bidir ? 1 : 0, e.rClamp ? 1 / e.rClamp : 0, 0, 0, 0, ic.param ?? 0, e.oc ? 1 : 0, e.vthR ?? 0], pos);
             // 定数 18〜20 は整数: IC の種類、種類ごとの状態の位置、表の番地のマスク（ROM は表の長さ − 1、RAM は持っている番地の数 − 1）
             def[pos + 18] = ic.kind ?? 0;
             def[pos + 19] = stateLen + 6 + 4 * nOut;
-            ext.push({ kind: ic.kind ?? 0, off: stateLen + 6 + 4 * nOut, len: ic.stateWords ?? 0 });
+            ext.push({ kind: ic.kind ?? 0, variant: ic.kind === 15 ? ic.lut[0] : 0, off: stateLen + 6 + 4 * nOut, len: ic.stateWords ?? 0 });
             def[pos + 20] = (ic.kind === 3 ? ic.stateWords : ic.lut.length) - 1;
             pos += 24;
         });
@@ -217,6 +222,7 @@ fn icLatch(X: u32, lutStart: u32, inb: u32, first: bool) -> vec2<u32> {
 // <dev>
 ${DEVS.wgsl}
 // </dev>
+// <seq>
 fn icRom(lutStart: u32, mask: u32, inb: u32) -> vec2<u32> {
     return vec2<u32>(icDef[lutStart + (inb & 0x7fffu & mask)], select(0u, 0xffu, ((inb >> 15u) & 3u) == 0u));
 }
@@ -393,6 +399,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = clamp((supply - P(par, 12u)) / P(par, 13u), 0.0, 1.0);      // 出力の強さ（電源が足りないと弱くなる）
 
     // 入力を 0 / 1 にする。しきい値の近くでは前の値のまま。つながっていない入力は 1
+    let vthNow = select(P(par, 2u), P(par, 23u) * supply, P(par, 23u) > 0.0);
     var inBits = icState[st + 3u];
     for (var p = 0u; p < nPins; p++) {
         let o = pinStart + 4u * p;
@@ -402,9 +409,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (icDef[o] != NONE) {
             let v = V(icDef[o]) - refG;
             bit = (inBits >> b) & 1u;
-            if (first) { bit = u32(v > P(par, 2u)); }
-            if (v > P(par, 2u) + P(par, 3u)) { bit = 1u; }
-            if (v < P(par, 2u) - P(par, 3u)) { bit = 0u; }
+            if (first) { bit = u32(v > vthNow); }
+            if (v > vthNow + P(par, 3u)) { bit = 1u; }
+            if (v < vthNow - P(par, 3u)) { bit = 0u; }
         }
         inBits = (inBits & ~(1u << b)) | (bit << b);
     }
@@ -439,6 +446,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         avPull = icState[X + 38u];
     }
     // </avr>
+    else if (kind == 15u) { res = icSeq(X, icDef[lutStart], inBits, first); }
+    if (P(par, 22u) > 0.5) { res.y &= ~res.x; res.x = 0u; }      // オープンコレクタ: Low だけを出す
 
     var outBits = icState[st + 4u];
     var enBits = icState[st + 5u];
@@ -713,7 +722,7 @@ struct Cur { i: f32, ga: f32, gb: f32, gg: f32 }
 // 部品の a → b の電流 [mA] と、各端子の電圧による微分 [mA/V]
 fn partEval(kind: u32, p: vec4<f32>, va: f32, vb: f32, vg: f32, pressed: bool) -> Cur {
     if (kind == 0u || kind == 2u) {                                 // 抵抗、スイッチ
-        if (kind == 2u && !pressed) { return Cur(0.0, 0.0, 0.0, 0.0); }
+        if (kind == 2u && pressed == (p.y > 0.5)) { return Cur(0.0, 0.0, 0.0, 0.0); }
         let g = 1.0 / p.x;
         return Cur((va - vb) * g, g, -g, 0.0);
     }
@@ -767,6 +776,12 @@ fn smax(a: f32, b: f32) -> vec2<f32> {           // なめらかな max（幅 50
 }
 fn partEvalX(kind: u32, p: vec4<f32>, va: f32, vb: f32, vg: f32, vd: f32) -> CurX {
     if (kind == 6u || kind == 7u) { return CurX(p.x * (va - vb - vg), p.x, -p.x, 0.0, 0.0); }
+    if (kind == 10u) {                           // トランジスタ: Is·(exp(±Vbe) − exp(±Vbc))
+        let f = partEval(4u, p, p.z * (vg - vb), 0.0, 0.0, false);
+        let r = partEval(4u, p, p.z * (vg - va), 0.0, 0.0, false);
+        return CurX(p.z * (f.i - r.i), r.ga, -f.ga, f.ga - r.ga, 0.0);
+    }
+    if (kind == 11u) { let c = partEval(1u, p, -va, -vb, -vg, false); return CurX(-c.i, c.ga, c.gb, c.gg, 0.0); }
     if (kind == 8u) {
         let th = tanh(clamp(p.y * (vg - vd) / p.z, -15.0, 15.0));
         let s = p.y * (1.0 - th * th);
@@ -2122,6 +2137,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const dt = opt.dt, WG = opt.wg ?? 64, K = opt.K ?? 8, batchCap = opt.batchCap ?? 1024;
         const maxIt = opt.maxIt ?? 30, stepTol = opt.stepTol ?? 1e-5, maxStep = opt.maxStep ?? 0.5;
         const probes = opt.probes ?? [];
+        if (f.partType.some(t => t === TYPE.CONTACT) || f.xfer?.some(Boolean) || f.ic?.ext?.some(e => e.kind > 15)) throw new Error('この回路は大きすぎるか、計算の版が対応していません（555、コンパレーター、リレー、フォトカプラ、アナログスイッチは、DK 法の版だけが扱います）');
         const only = opt.only;      // 計測用: 'lines' / 'clusters' だけを回す（結果は正しくない）
         const { N, EL, EP } = f;
         const { cl, NC, withParts, maxNodes } = buildClusters(f, K);
@@ -2149,6 +2165,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             const t = f.partType[p];
             if (t === TYPE.CAP) partF[8 * p + 4] = f.partP0[p] / dt;
             else if (t === TYPE.VSRC) { partF[8 * p + 4] = 1 / f.partP0[p]; partF[8 * p + 6] = f.partP2[p]; partF[8 * p + 7] = f.partP3[p] * dt * 1e-9; }
+            else if (t === TYPE.BJT) partF[8 * p + 6] = f.partP2[p];
             else if (hasD(t)) { partF[8 * p + 4] = 1 / f.partP0[p]; partF[8 * p + 6] = f.partP2[p]; part[8 * p + 7] = f.partD[p]; }
         };
         for (let p = 0; p < EP; p++) packPart(p);
@@ -2655,7 +2672,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             f.partType[i] = e.type; f.partA[i] = e.from; f.partB[i] = e.to; f.partG[i] = e.gate;
             if (e.type === TYPE.NMOS) { f.partP0[i] = e.vth; f.partP1[i] = e.k; }
             else if (e.type === TYPE.DIODE) { f.partP0[i] = e.is; f.partP1[i] = e.nvt; }
-            else f.partP0[i] = e.r;
+            else { f.partP0[i] = e.r; if (e.nc) f.partP1[i] = 1; }
         });
         f.ic = flattenIcs(circuit, parts);
         return f;

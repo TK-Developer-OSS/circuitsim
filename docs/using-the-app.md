@@ -35,7 +35,7 @@ Boards with a CPU use a fast engine down to about 1 ms per second and a voltage-
 
 A monitor cannot show a 1 MHz square wave in real time. On small boards, a signal that would switch at 60 Hz or more on screen is drawn as steadily High, and its voltage is shown as a range, for example `approx. 0.0V〜5.0V`. These are the lowest and highest values in the last cycle, rounded to 0.1 V. Slow the time scale down to see the signal actually switch.
 
-This applies to boards with up to 48 nets, not to CPU boards or analog boards.
+This applies to boards with up to 48 nets, not to CPU boards or audio boards.
 
 ## Oscilloscope
 
@@ -49,11 +49,15 @@ The scope is not available on CPU boards or boards with more than 48 nets.
 
 ## Switches
 
-Every switch on the board becomes a button in the left panel, with its key in brackets. Hold the button or key to close the switch. Shift + click keeps it closed. Some switches toggle on each click.
+Every switch on the board becomes a button in the left panel, with its key in brackets. Hold the button or key to close the switch. Shift + click keeps it closed. Slide, toggle and DIP switches flip on each click. A slide switch in the battery line starts in the on position.
 
 ## Supplies, generators and knobs
 
-On analog boards, a DC supply is attached to the power jack and a sine generator to the input jack. Their values can be changed while the circuit runs. Potentiometers appear as sliders.
+On analog boards, a DC supply is attached to the power jack and a sine generator to the input jack. Their values can be changed while the circuit runs.
+
+On boards with transistors, a 555, relays or 4000 logic, CircuitSim looks for the supply in this order: a battery, a DC jack, a two-pin connector with a voltage in its value, then a net named like `+9V` or `VCC` (taken as 5 V). A net named `GND`, or the negative side of the battery, is 0 V.
+
+Potentiometers appear as sliders, and so do light, temperature and force sensors.
 
 ## Consoles and firmware
 

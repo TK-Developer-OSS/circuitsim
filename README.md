@@ -16,6 +16,7 @@ It is made mainly for people who are learning electronics: draw a board, watch i
 ## What it does
 
 - **Opens KiCad boards as they are.** Tracks and pads are coloured by voltage. Boards without tracks are shown with wires from pad to pad.
+- **Knows common hobby parts.** Over 170 transistors (2SC1815, 2N3904, IRLZ44N, …), the 555, relays, 7-segment LEDs, 4000-series and 74-series logic. A blinker or an LED chaser runs in real time.
 - **Runs firmware in real time.** Z80 (8 MHz), 8088 (4.9 MHz) and ATmega328P (16 MHz, the Arduino Uno's chip).
 - **Slows time down.** Go from real time to a billionth of it, and watch single clock edges.
 - **Has an oscilloscope.** Click a pin or a track to attach it.

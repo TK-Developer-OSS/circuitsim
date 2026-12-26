@@ -21,7 +21,7 @@ CircuitSim is for learning, and for catching mistakes before you order a board. 
 | Power supply noise | Digital circuits work here without the 0.1 µF decoupling capacitor next to each IC. Real ones may not. |
 | Heat and damage | Nothing overheats or burns out. An LED without a resistor will not fail here. |
 | Crosstalk and interference | Not modelled. |
-| Bipolar transistors | There is no model. In a TO-92 footprint they are wrongly treated as a 2N7000 MOSFET. |
+| Breakdown and overload | Transistors have no voltage, current or power limit. A relay coil or motor makes no voltage spike, so a missing flyback diode goes unnoticed. |
 | Differences between individual parts | Values are typical for the logic family, not taken from the datasheet of your part. |
 | Nets with missing copper | A net with no copper at all is connected with a drawn wire. Run KiCad's Design Rules Checker. |
 
@@ -29,7 +29,7 @@ CircuitSim is for learning, and for catching mistakes before you order a board. 
 
 **Both engines**
 
-- The supply on digital boards is fixed at 5 V.
+- The supply on logic-only and CPU boards is fixed at 5 V. Boards with discrete parts use the voltage of the battery, jack or supply net.
 - The inside of an IC is a logic table or a state machine, not transistors.
 
 **Fast engine (CPU boards near real time)**
@@ -38,6 +38,14 @@ CircuitSim is for learning, and for catching mistakes before you order a board. 
 - One CPU per board. A circuit it cannot handle switches to the voltage-level engine, which is much slower.
 - Interrupts and reset are sampled between instructions, and the 8088's READY pin is not observed.
 - PWM pins show their average voltage.
+
+**Boards with discrete parts (transistors, 555, relays, 4000 logic, …)**
+
+- Transistors use the Ebers-Moll equations with a typical gain. The gain does not change with current or temperature.
+- The time step is 1 to 33 µs, chosen from the resistors and capacitors. Anything faster, such as the switching edge itself, is not shown.
+- A slow oscillator can be a few percent off the value from the formula.
+- Sensors, buzzers and motors are resistors. Sound and rotation are not simulated.
+- About 45 internal nodes fit. Larger boards fall back to the voltage-level engine, or stop with a message.
 
 **Analog boards**
 
@@ -54,6 +62,7 @@ CircuitSim is for learning, and for catching mistakes before you order a board. 
 - Z80: all 67 tests of zexdoc pass.
 - 8088: every instruction is compared with recordings from a real CPU.
 - ATmega328P: instructions are compared with a separately written calculation, not with a real chip.
-- Analog parts: compared with results that can be worked out by hand.
+- Analog parts, transistors, timers and relays: compared with results that can be worked out by hand.
+- Logic pin numbers and transistor pinouts: compared with the KiCad symbol libraries.
 
 [Development](development.md#checks) explains how to run these checks.

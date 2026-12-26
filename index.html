@@ -27,6 +27,8 @@
     <script src='sim/dev.js'></script>
     <script src='sim/avr.js'></script>
     <script src='sim/board_uno.js'></script>
+    <script src='sim/parts_db.js'></script>
+    <script src='sim/logic_db.js'></script>
     <script src='sim/packet_sim.js'></script>
     <script src='sim/engine.js'></script>
     <script src='sim/dk.js'></script>
@@ -181,6 +183,11 @@
 
         // 色は Tailwind v4 のパレット（vendor/tailwindcss-browser-4.3.5.js の --color-* と同じ値）
         const TW = {
+            // LED の色とリレーの箱
+            'blue-200': 'oklch(88.2% 0.059 254.128)', 'blue-600': 'oklch(54.6% 0.245 262.881)', 'slate-50': 'oklch(98.4% 0.003 247.858)',
+            'emerald-100': 'oklch(95% 0.052 163.051)', 'fuchsia-200': 'oklch(90.3% 0.076 319.62)', 'fuchsia-400': 'oklch(74% 0.238 322.16)',
+            'lime-200': 'oklch(93.8% 0.127 124.321)', 'lime-400': 'oklch(84.1% 0.238 128.85)', 'orange-200': 'oklch(90.1% 0.076 70.697)',
+            'orange-400': 'oklch(75% 0.183 55.934)', 'yellow-50': 'oklch(98.7% 0.026 102.212)',
             'slate-100': 'oklch(96.8% 0.007 247.896)',
             'slate-200': 'oklch(92.9% 0.013 255.508)',
             'slate-300': 'oklch(86.9% 0.022 252.894)',
@@ -516,11 +523,65 @@
             const metal = mat('slate-200', { metalness: 0.5 }), dark = mat('slate-700');
             const legs = (w, h) => { for (const p of fp.pads) if (!p.drill && p.w * p.h < 6) box(p.w * w, h, p.h * w, p.x, h / 2, p.y, metal); };
             const size = /_(\d\d)(\d\d)Metric/.exec(lib), L = size ? +size[1] / 10 : 0, W = size ? +size[2] / 10 : 0;
-            if (/^LED_\d+_/.test(lib)) {
-                const green = /GREEN/i.test(fp.value);
+            const kind = PacketSim.kindOf(fp), lit = (key, on, off, geo, x, y, z) => {       // 電流で光る面（key = 計算の素子の名前）
+                const m = new THREE.MeshStandardMaterial({ color: tw(off), roughness: 0.3, transparent: true, opacity: 0.95, emissive: tw(on), emissiveIntensity: 0 });
+                m.userData = { off: tw(off), on: tw(on) }; ledMaterials[key] = m;
+                const o = new THREE.Mesh(geo, m); o.position.set(x, y, z); g.add(o); return o;
+            };
+            if (kind === 'seg7') {               // 7 セグメント LED: 黒い箱の上に、a〜g と小数点の棒。数字の上は 1 番の足の列（a 側）
+                const C = SimParts.ledOf(fp.value) ?? { on: 'red-500' }, along = x1 - x0 >= z1 - z0, W = along ? Math.max(12.6, x1 - x0 + 2) : 12.6, D = along ? Math.max(19, z1 - z0 + 3) : 19;
+                const y = 8.05, p1 = fp.pads.find(p => p.num === '1') ?? fp.pads[0], c = new THREE.Group();
+                box(W, 7.5, D, mx, 4.2, mz, mat('slate-800'));
+                c.position.set(mx, 0, mz); if (Math.abs(p1.y - mz) >= Math.abs(p1.x - mx) && p1.y < mz && along) c.rotation.y = Math.PI; g.add(c);
+                const w = 6, h = 5.6, t = 1.1, bars = { A: [0, -h, w - t, t], G: [0, 0, w - t, t], D: [0, h, w - t, t], F: [-w / 2, -h / 2, t, h - t], B: [w / 2, -h / 2, t, h - t], E: [-w / 2, h / 2, t, h - t], C: [w / 2, h / 2, t, h - t], DP: [w / 2 + 1.7, h, t, t] };
+                for (const [s, [x, z, bw, bd]] of Object.entries(bars)) c.add(lit(`${fp.ref}.${s}`, C.on, 'slate-600', new THREE.BoxGeometry(bw, 0.1, bd), x, y, z));
+                legs(1, 0.4);
+            } else if (kind === 'rgb') {
+                const r = Math.min(2.5, Math.max(1.2, (x1 - x0) / 2 || 2.5));
+                cyl(r, 5, mx, 4.5, mz, mat('slate-50', { transparent: true, opacity: 0.35, depthWrite: false }));
+                [['R', 'red-500'], ['G', 'green-400'], ['B', 'blue-500']].forEach(([s, col], k) => lit(`${fp.ref}.${s}`, col, 'slate-200', new THREE.SphereGeometry(r * 0.42, 20, 12), mx + r * 0.45 * Math.cos(2.1 * k), 7, mz + r * 0.45 * Math.sin(2.1 * k)));
+                for (const p of fp.pads) if (p.drill) cyl(0.25, 2, p.x, 1, p.y, metal, 8);
+            } else if (kind === 'relay') {       // リレー（青い箱）。上の面に型番
+                const w = x1 - x0 + 3, d = z1 - z0 + 3;
+                box(w, 13, d, mx, 6.8, mz, mat('blue-600', { roughness: 0.4 }));
+                const c = new THREE.Group(); c.position.set(mx, 0, mz); g.add(c);
+                bodyMark(c, fp.value, w - 2, 3, 13.33, 0, { top: true, rot: fp.rot });
+            } else if (kind === 'load' && /Buzzer|Beeper|Speaker|Piezo|PKM/i.test(lib)) {
+                const r = Math.max(5, Math.min(12, Math.hypot(x1 - x0, z1 - z0) * 0.8)); cyl(r, 8.5, mx, 4.5, mz, mat('slate-800')); cyl(r * 0.18, 0.05, mx, 8.8, mz, mat('slate-300'), 20);
+            } else if (kind === 'switch' && !/^SW_PUSH/.test(lib) && fp.pads.length && fp.pads[0].drill) {      // スライド、トグル、DIP、タクト
+                const us = PacketSim.switchUnits(fp), at = (n) => fp.pads.find(p => p.num === n);
+                box(x1 - x0 + 2.4, 3.6, z1 - z0 + 2.6, mx, 2.2, mz, mat(us[0].slide ? 'slate-700' : 'slate-300', { metalness: 0.2 }));
+                for (const u of us) {
+                    const ps = u.pins.map(at).filter(Boolean), x = us.length > 1 ? ps.reduce((s, p) => s + p.x, 0) / ps.length : mx, z = us.length > 1 ? ps.reduce((s, p) => s + p.y, 0) / ps.length : mz;
+                    const b = u.slide ? box(1.6, 1.8, 1.6, x, 4.6, z, mat('slate-50', { transparent: true, opacity: 0.98 })) : cyl(1.75, 1.6, x, 4.6, z, mat('rose-400', { transparent: true, opacity: 0.95 }));
+                    b.userData.y = 4.6; switchButtons[u.name] = b;
+                }
+            } else if (/^CP_Radial/.test(lib) && fp.pads.length === 2) {       // 電解コンデンサ（立った筒。マイナスの側に帯）
+                const r = +(/_D([\d.]+)mm/.exec(lib)?.[1] ?? 5) / 2, h = Math.max(7, Math.min(20, r * 3)), minus = fp.pads.find(p => p.num === '2') ?? fp.pads[1], a = Math.atan2(minus.y - mz, minus.x - mx);
+                cyl(r, h, mx, h / 2 + 0.6, mz, mat('slate-700', { roughness: 0.45 }));
+                const band = new THREE.Mesh(new THREE.CylinderGeometry(r + 0.02, r + 0.02, h, 16, 1, true, Math.PI / 2 - a - 0.4, 0.8), mat('slate-200')); band.position.set(mx, h / 2 + 0.6, mz); g.add(band);
+                cyl(r * 0.88, 0.04, mx, h + 0.63, mz, mat('slate-300', { metalness: 0.6, roughness: 0.35 }));
+                for (const p of fp.pads) cyl(0.25, 0.8, p.x, 0.4, p.y, metal, 8);
+            } else if (kind === 'diode' && fp.pads.length === 2 && fp.pads[0].drill) {      // リード線のダイオード（カソードの側に帯）。小信号はガラス、ほかは黒い樹脂
+                const k = fp.pads.find(p => p.func === 'K') ?? fp.pads.find(p => p.num === '1') ?? fp.pads[0], a = fp.pads.find(p => p !== k), span = Math.hypot(a.x - k.x, a.y - k.y);
+                const glass = /DO-35|DO-34/.test(lib), r = glass ? 0.95 : 1.35, l = Math.min(span - 1.6, glass ? 3.9 : 5.2), c = new THREE.Group();
+                c.position.set(k.x, 0, k.y); c.rotation.y = -Math.atan2(a.y - k.y, a.x - k.x); g.add(c);
+                const rod = (r, l, x, m) => { const o = new THREE.Mesh(new THREE.CylinderGeometry(r, r, l, 24), m); o.rotation.z = Math.PI / 2; o.position.set(x, 1.6, 0); c.add(o); };
+                if (l > 1) { rod(r, l, span / 2, mat(glass ? 'orange-400' : 'slate-800', { roughness: 0.35 })); rod(r + 0.02, 0.7, span / 2 - l / 2 + 0.8, mat(glass ? 'slate-800' : 'slate-300')); }
+                rod(0.3, span, span / 2, metal);
+                for (const p of [k, a]) cyl(0.3, 1.6, p.x, 0.8, p.y, metal, 8);
+            } else if (/^TO-(220|126|247|3P)/.test(lib) && fp.pads.length >= 3) {      // TO-220 など: 黒い樹脂と、背中の金属の板
+                const w = /^TO-126/.test(lib) ? 7.8 : /^TO-(247|3P)/.test(lib) ? 15.5 : 10, h = w * 0.9;
+                box(w, h, 3.2, mx, 3 + h / 2, mz, mat('slate-700')); if (w > 8) box(w, h * 1.65, 1.2, mx, 3 + h * 0.825, mz - 2, mat('slate-300', { metalness: 0.6, roughness: 0.35 }));
+                for (const p of fp.pads) box(0.9, 3.2, 0.5, p.x, 1.6, p.y, metal);
+                const c = new THREE.Group(); c.position.set(mx, 0, mz); g.add(c); bodyMark(c, fp.value, w - 1.5, 2, 3 + h * 0.6, 1.63, {});
+            } else if (/^Battery/i.test(lib) && fp.pads.length >= 2) {        // 電池ホルダー
+                const w = Math.max(12, x1 - x0 + 3), d = Math.max(12, z1 - z0 + 3); box(w, 4, d, mx, 2.4, mz, dark); cyl(Math.min(w, d) / 2 - 1, 1.2, mx, 4.7, mz, mat('slate-200', { metalness: 0.6, roughness: 0.3 }));
+            } else if (/^LED_\d+_/.test(lib)) {
+                const C = SimParts.ledOf(fp.value) ?? { on: 'yellow-400', off: 'amber-100' };
                 box(L, 0.4, W, mx, 0.25, mz, mat('slate-100'));
-                const m = new THREE.MeshStandardMaterial({ roughness: 0.25, transparent: true, opacity: 0.95, emissive: tw(green ? 'green-400' : 'yellow-400'), emissiveIntensity: 0 });
-                m.userData = { off: tw(green ? 'emerald-200' : 'amber-100'), on: tw(green ? 'green-400' : 'yellow-400') };
+                const m = new THREE.MeshStandardMaterial({ roughness: 0.25, transparent: true, opacity: 0.95, emissive: tw(C.on), emissiveIntensity: 0 });
+                m.userData = { off: tw(C.off), on: tw(C.on) };
                 m.color.copy(m.userData.off);
                 ledMaterials[fp.ref] = m;
                 box(L * 0.62, 0.6, W * 0.95, mx, 0.7, mz, m);
@@ -662,8 +723,10 @@
                 g.add(label);
             } else if (lib.startsWith('LED_')) {
                 // 5 mm 砲弾型。中心はパッド 1 と 2 の中間
-                const m = new THREE.MeshStandardMaterial({ color: tw('rose-300'), roughness: 0.25,
-                    transparent: true, opacity: 0.9, emissive: tw('rose-500'), emissiveIntensity: 0 });
+                const C = SimParts.ledOf(fp.value) ?? { on: 'red-500', off: 'rose-300' };
+                const m = new THREE.MeshStandardMaterial({ color: tw(C.off), roughness: 0.25,
+                    transparent: true, opacity: 0.9, emissive: tw(C.on === 'red-500' ? 'rose-500' : C.on), emissiveIntensity: 0 });
+                m.userData = { off: tw(C.off), on: tw(C.on) };
                 ledMaterials[fp.ref] = m;
                 const flange = new THREE.Mesh(new THREE.CylinderGeometry(2.9, 2.9, 1, 32), m);
                 flange.position.set(1.27, 1.5, 0);
@@ -1116,7 +1179,7 @@
                     for (const [node, sign] of [[e.from, -1], [e.to, +1]]) {
                         if (circuit.nodes[node].name !== net) continue;
                         const cand = fp.pads.filter(p => p.net === net && padVert(p) &&
-                            (e.type !== PacketSim.TYPE.NMOS || p.func === (sign < 0 ? 'D' : 'S')) &&
+                            (e.type !== PacketSim.TYPE.NMOS || !fp.pads.some(q => q.func === 'D') || p.func === (sign < 0 ? 'D' : 'S')) &&
                             (e.type !== PacketSim.TYPE.PIN || (sign < 0 && p.num === e.pin)));     // IC の端子: その番号のパッドから出入りする
                         const v = cand.length ? padVert(cand[0]) : null;
                         if (v) v.coef.set(k, (v.coef.get(k) ?? 0) + sign);
@@ -1162,6 +1225,12 @@
             analog: async (pcb) => {
                 const fps = pcb.footprints.slice();
                 for (const ins of BOARD.instruments ?? []) {
+                    if (ins.net) {          // ネットに当てる電源（ui/boards.js の supplies）: そのネットのパッドの所に置く
+                        const pads = pcb.footprints.flatMap(f => f.pads.map(p => ({ p, f }))), at = (net) => (pads.find(({ p, f }) => p.net === net && f.ref === ins.at) ?? pads.find(({ p }) => p.net === net))?.p;
+                        const [a, b] = [at(ins.net), at(ins.netMinus ?? '/GND')];
+                        if (a && b) fps.push({ ref: ins.ref, value: ins.label, lib: 'CircuitSim:Instrument', pads: [{ ...a, num: '+', func: '' }, { ...b, num: '-', func: '' }], src: { dc: ins.dc, amp: 0, freq: 0, r: ins.r } });
+                        continue;
+                    }
                     const jack = pcb.footprints.find(f => f.ref === ins.at);
                     if (!jack) { showError(`道具をつなぐ部品 ${ins.at} がありません`); throw new Error('no jack'); }
                     const pin = (num) => { const p = jack.pads.find(q => q.num === num); return { ...p, num: num === ins.plus ? '+' : '-', func: '' }; };
@@ -1195,7 +1264,7 @@
         const prepared = BOARD.prepare ? await PREPARE[BOARD.prepare](pcb) : { pcb, info: null };
         // ファイルから開いた基板: 組み込みの表の sim の決まり（ui/boards.js が fp.simRule に置いた）を、計算に載せる部品にだけ当てる
         if (BOARD.fromFile && prepared.pcb.footprints.some(f => f.simRule))
-            prepared.pcb = { ...prepared.pcb, footprints: prepared.pcb.footprints.flatMap(f => f.simRule ? PacketSim.simReplace(f, f.simRule, '/VDD', prepared.pcb) : [f]) };
+            prepared.pcb = { ...prepared.pcb, footprints: prepared.pcb.footprints.flatMap(f => f.simRule ? PacketSim.simReplace(f, f.simRule, BOARD.prepare === 'analog' ? null : '/VDD', prepared.pcb) : [f]) };
         const simPcb = prepared.pcb;
         const board = buildBoard(pcb, simPcb);
         ui['board-title'].textContent = BOARD.title; ui['board-sub'].textContent = BOARD.sub; ui['board-note'].textContent = BOARD.note;
@@ -1216,13 +1285,13 @@
         }
         if (BOARD.rom) PacketSim.IC_MODELS['28C256'].lut = PacketSim.romImage(PacketSim.Z80_PROGRAMS[BOARD.rom]);       // 基板ごとの ROM のプログラム
         CS_MARK('scene');
-        const circuit = PacketSim.buildLineCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.001, chains: true, vthMismatch: BOARD.vthMismatch, groundPlane: BOARD.groundPlane, supplyR: BOARD.supplyR, pots: BOARD.pots, loosePads: !!BOARD.fromFile });     // loosePads: 手で引いた基板（packet_sim.js の padNode）
+        const circuit = PacketSim.buildLineCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.001, chains: true, vthMismatch: BOARD.vthMismatch, groundPlane: BOARD.groundPlane, supplyR: BOARD.supplyR, pots: BOARD.pots, supply: BOARD.supply, loosePads: !!BOARD.fromFile });     // loosePads: 手で引いた基板（packet_sim.js の padNode）
         const paths = linePaths(circuit);
         const tracks = buildLineTracks(board.root, circuit, trackWidth);
         // 粗い刻み（1 ns を超える）用の回路: 集中定数（1 ネット = 1 ノード、配線の遅延なし）。どんな刻みでも安定に解ける
         // スイッチは 100 Ω にする: 刻みが µs 単位になると「刻み × 通しやすさ」が容量の 1000 万倍を超え、単精度では解けなくなる（1 Ω で NaN になった）
         CS_MARK('line-circuit');
-        const lumped = PacketSim.buildCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.1, vthMismatch: BOARD.vthMismatch, pots: BOARD.pots });
+        const lumped = PacketSim.buildCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: BOARD.mixed ? 0.0005 : 0.1, vthMismatch: BOARD.vthMismatch, pots: BOARD.pots, supply: BOARD.supply });
         const lumpedPathList = lumpedPaths(simPcb, lumped);
         const netOf = circuit.nodes.map(n => lumped.nodeIndex[n.net]);          // 伝搬の回路の接点 → 集中定数のノード
         // オシロスコープ（BOARD.scope のある基板）: 集中定数の版に、浮いた接点すべての電圧を毎刻み返させる（probes）。固定の接点（GND）は値のまま
@@ -1235,7 +1304,7 @@
         // （バッチの終わりの電圧をそのまま塗ると、たまたま写った値で 10 Hz ほどのちらつきに見える）。
         // 集中定数の版に接点の電圧を毎刻み返させて、立ち上がりから立ち上がりまでの周期を、解いた時間で測る（1 バッチより長い周期も、バッチをまたいで測れる）
         const FAST_HZ = 60;              // モニターの 1 秒のコマ数。これより速い点滅は映せない
-        const blinkNodes = BOARD.scope || BOARD.prepare === 'analog' ? [] : lumped.nodes.map((n, i) => ({ n, i })).filter(({ n }) => !n.hidden && n.fixed === null).map(({ i }) => i);
+        const blinkNodes = BOARD.scope || (BOARD.prepare === 'analog' && !BOARD.mixed) ? [] : lumped.nodes.map((n, i) => ({ n, i })).filter(({ n }) => !n.hidden && n.fixed === null).map(({ i }) => i);
         if (blinkNodes.length > 48) blinkNodes.length = 0;       // 読み戻しが重くなるので、小さな回路だけ
         // オシロを当てる: 接点（集中定数のノード k）をチャンネル ch につなぐ。オシロの無い基板では、最初に当てたときに作る（blinkNodes の電圧は毎刻み返ってきている）。
         // 画面の電圧はおおよその範囲、詳しい波形はオシロ、という分け方
@@ -1299,11 +1368,12 @@
                     + (ins.kind === 'dc' ? num('dc', ins.dc, 0.1, 'V') : num('freq', ins.freq, 10, 'Hz') + num('amp', ins.amp, 0.01, 'V'))
                     + '</div>');
             }
-            const pots = simPcb.footprints.filter(f => /^Potentiometer/i.test(f.lib.split(':')[1] ?? ''));
+            // 可変抵抗と、抵抗が変わるセンサー（CdS、サーミスタなど）
+            const pots = simPcb.footprints.filter(f => ['pot', 'sensor'].includes(PacketSim.kindOf(f))), sensor = (f) => (PacketSim.kindOf(f) === 'sensor' ? SimParts.sensorOf(f.value, f.lib) : null);
             for (const fp of pots) {
-                const pos = BOARD.pots?.[fp.ref] ?? 0.5;
-                rows.push(`<label class='flex items-center gap-2' data-pot='${fp.ref}'><span class='w-24 shrink-0'>${fp.ref} ${BOARD.potLabels?.[fp.ref] ?? ''}<br><span class='text-[10px] text-slate-400'>${fp.value}</span></span>`
-                    + `<input type='range' min='0' max='1' step='0.01' value='${pos}' class='flex-1 accent-sky-500'><span data-k='pv' class='w-8 text-right font-mono'>${Math.round(pos * 100)}</span></label>`);
+                const pos = BOARD.pots?.[fp.ref] ?? sensor(fp)?.pos ?? 0.5;
+                rows.push(`<label class='flex items-center gap-2' data-pot='${fp.ref}'><span class='w-24 shrink-0'>${fp.ref} ${BOARD.potLabels?.[fp.ref] ?? sensor(fp)?.label ?? ''}<br><span class='text-[10px] text-slate-400'>${fp.value}</span></span>`
+                    + `<input type='range' min='0' max='1' step='0.01' value='${pos}' class='min-w-0 flex-1 accent-sky-500'><span data-k='pv' class='w-8 text-right font-mono'>${Math.round(pos * 100)}</span></label>`);
             }
             if (rows.length) {
                 box.innerHTML = rows.join('');
@@ -1322,8 +1392,8 @@
                         const ref = pot.dataset.pot, pos = +e.target.value, fp = pots.find(f => f.ref === ref);
                         (BOARD.pots ??= {})[ref] = pos;
                         pot.querySelector('[data-k=pv]').textContent = Math.round(pos * 100);
-                        const { r1, r2 } = PacketSim.potParts(fp.value, pos);
-                        lumped.elements.forEach((x, k) => { if (x.ref === ref && x.pot) { x.r = x.pot === 1 ? r1 : r2; push(k, [x.r]); } });
+                        const S = sensor(fp), { r1, r2 } = S ? {} : PacketSim.potParts(fp.value, pos);
+                        lumped.elements.forEach((x, k) => { if (x.ref === ref && x.pot) { x.r = x.pot === 3 ? SimParts.sensorR(S, pos) : x.pot === 1 ? r1 : r2; push(k, [x.r]); } });
                     }
                 });
             }
@@ -1414,6 +1484,7 @@
         { const o = new URLSearchParams(location.search).get('once'); if (o !== null) WAVE_OPT.once = o === '1'; }
         const WAVE_MAX_NS = BOARD.waveMaxNs ?? 1;   // 配線を遅延線で解く刻みの上限（基板ごと。既定 1 ns）
         const isCoarse = () => SIM.tickNs > WAVE_MAX_NS;      // それを超える刻みは集中定数で解く
+        let mixedFail = '';         // 個別部品の基板を DK 法の版で動かせなかった理由
         let switching = false;      // エンジンを作り直している間は、新しいバッチを投げない
         let pending = null;         // 投げたバッチの約束（作り直す前に、これが返るのを待つ）
         let carryIc = null;         // 引き継ぐ IC の状態（Z80 のレジスタ、RAM、ラッチなど）
@@ -1510,10 +1581,16 @@
                 // 小さな回路は 1 つのワークグループの中で刻みを回す版（fused、結果は同じで 3.5 倍速い）
                 // 修正量の上限は 5 V、反復は 100 回まで（既定の 0.5 V / 30 回では、粗い刻みでスイッチを押したとき収束せず NaN になった）
                 // アナログの基板は DK 法の版（sim/dk.js。非線形の素子のポートだけニュートン法にかける。オーバードライブの基板で 1 刻み 81 → 16 µs）。使えない回路なら集中定数の版
-                if (BOARD.prepare === 'analog') e = await SimEngine.createDK(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, maxStep: BOARD.maxStep ?? 5, maxIt: 100, probes: scopeProbes })
-                    .catch((err) => { console.warn(err.message); return null; });
-                e ??= await SimEngine.create(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, K: BOARD.K ?? 16, fused: 'auto', probes: scope ? scopeProbes : blinkNodes });
-                if (BOARD.prepare === 'analog' && !last) await e.settle();      // 電源を入れた直後の充電を飛ばし、直流の動作点から始める
+                if (BOARD.prepare === 'analog' && !mixedFail) e = await SimEngine.createDK(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, probes: scope && BOARD.scope ? scopeProbes : blinkNodes })
+                    .catch((err) => { console.warn(err.message); if (BOARD.mixed) mixedFail = err.message; return null; });
+                if (mixedFail && lumped.elements.some(x => x.type === TYPE.CONTACT) || mixedFail && lumped.ics.some(x => x.kind >= PacketSim.IC_KIND.TMR)) throw new Error(`この回路は計算できません: ${mixedFail}`);
+                if (mixedFail && BOARD.mixed) {         // 大きすぎて入らないとき: 論理の基板と同じ集中定数の版で、細かい刻みで解く（遅い）
+                    BOARD.mixed = false; BOARD.tickNs = undefined; SIM.solveMaxNs = 100; SIM.tickNs = Math.min(SIM.tickNs, 100);
+                    ui['board-note'].textContent = [`部品が多いので、遅い版で計算している（${mixedFail}）`, BOARD.note].filter(Boolean).join('。');
+                }
+                e ??= await SimEngine.create(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, K: mixedFail ? 48 : BOARD.K ?? 16, fused: 'auto', probes: BOARD.scope ? scopeProbes : blinkNodes })
+                    .catch((err) => { throw mixedFail ? new Error(`この回路は大きすぎて計算できません: ${mixedFail}`) : err; });
+                if (BOARD.prepare === 'analog' && !BOARD.mixed && !mixedFail && !last) await e.settle();      // 電源を入れた直後の充電を飛ばし、直流の動作点から始める
                 scope?.reset(e.dt);
             } else {
                 // 計算の途中で刻みが変わったときは、電圧と配線の電流を引き継いで続きから始める
@@ -1714,7 +1791,7 @@
             high: `${BADGE_BASE} bg-rose-50 text-rose-500 ring-rose-200`,
             low:  `${BADGE_BASE} bg-sky-50 text-sky-500 ring-sky-200`,
         };
-        const vdd = PacketSim.DEFAULTS.vdd;
+        const vdd = BOARD.supply ?? PacketSim.DEFAULTS.vdd;
         const mtx = new THREE.Matrix4();
         const paint = (m, v, front = false) => m.color.copy(front ? FRONT_LOW : LOW_COLOR).lerp(front ? FRONT_HIGH : HIGH_COLOR, Math.min(1, Math.max(0, v / vdd)));
 
@@ -2080,7 +2157,7 @@
         function render(dtSec) {
             // スイッチのボタン（押している間は沈める）
             circuit.elements.forEach(e => {
-                if (e.type === TYPE.SWITCH && switchButtons[e.ref]) switchButtons[e.ref].position.y = (switchButtons[e.ref].userData.y ?? 4.25) - (held.has(e.ref) ? 0.65 : 0);
+                if (e.type === TYPE.SWITCH && switchButtons[e.sw ?? e.ref]) switchButtons[e.sw ?? e.ref].position.y = (switchButtons[e.sw ?? e.ref].userData.y ?? 4.25) - (held.has(e.sw ?? e.ref) ? 0.65 : 0);
             });
             if (!latest) return;
             const c = circuit, out = latest, spanNs = latest.spanNs;
@@ -2120,7 +2197,7 @@
             }
             if (glowInst) { glowInst.count = nGlow; glowInst.instanceMatrix.needsUpdate = true; glowInst.material.opacity = 0.8 * pulse; }
             if (winInst) { winInst.visible = show !== 'glow'; if (winDirty) winInst.instanceColor.needsUpdate = true; }
-            const badge = (el, v) => { el.className = v > vdd / 2 ? BADGE.high : BADGE.low; el.textContent = `${v.toFixed(2)} V`; };
+            const badge = (el, v) => { el.className = v > vdd / 2 ? BADGE.high : BADGE.low; el.textContent = `${(Math.abs(v) < 0.005 ? 0 : v).toFixed(2)} V`; };
             for (const o of outputs) {
                 badge(o.el, volt(o.node));
                 const f = out.fast?.get(netOf[o.node]);
@@ -2133,12 +2210,13 @@
 
             // LED（最後のバッチの間に流れた平均の電流で光らせる）
             c.elements.forEach((e, k) => {
-                if (e.type !== TYPE.DIODE || !ledMaterials[e.ref]) return;
+                const lk = e.led ?? e.ref;
+                if (e.type !== TYPE.DIODE || !ledMaterials[lk]) return;
                 const ma = Math.max(0, out.partAcc[partIndex.get(k)] / spanNs);
-                const f = Math.min(1, ma / LED_FULL_MA), own = ledMaterials[e.ref].userData;
-                ledMaterials[e.ref].emissiveIntensity = 2.2 * f;
+                const f = Math.min(1, ma / LED_FULL_MA), own = ledMaterials[lk].userData;
+                ledMaterials[lk].emissiveIntensity = 2.2 * f;
                 LED_OFF ??= tw('rose-300'); LED_ON ??= tw('red-500');
-                ledMaterials[e.ref].color.copy(own.off ?? LED_OFF).lerp(own.on ?? LED_ON, f);
+                ledMaterials[lk].color.copy(own.off ?? LED_OFF).lerp(own.on ?? LED_ON, f);
             });
 
             // ドット: 配線の電流 [mA] に比例した速さで流す（見た目の表現。再生中だけ進める）。
@@ -2222,7 +2300,7 @@
         ui.play.onclick = () => { playing = !playing; ui.play.textContent = playing ? '停止' : '再生'; };
         // リセット = 電源の入れ直し。時刻を 0 に戻し、スイッチをすべて離して、電圧 0 から計算し直す。スケールと刻みは変えない
         ui.reset.onclick = () => {
-            swButtons.forEach(sw => { sw.latched = false; setSwitch(sw, false); });
+            swButtons.forEach(sw => { sw.latched = (BOARD.on ?? []).includes(sw.ref); setSwitch(sw, sw.latched); });
             latest = null; simNs = 0;                           // 引き継ぐ状態を捨てる（startEngine は latest が無ければ最初から始める）
             if (faultBox) faultBox.classList.add('hidden');
             if (!playing) { playing = true; ui.play.textContent = '停止'; }
@@ -2239,7 +2317,8 @@
             { x: -6, label: '1 µs', sub: '100 万分の 1', span: 3 }, { x: -7, label: '100 ns', sub: '1000 万分の 1', span: 3 }, { x: -8, label: '10 ns', sub: '1 億分の 1', span: 3 }, { x: -9, label: '1 ns', sub: '10 億分の 1', span: 3 }];
         // 精密版の刻みは、スケールで決まる: 1 秒に 約 1000 刻み（1 µs/秒 → 1 ns、100 ns/秒 → 100 ps、10 ns/秒 より遅いと 10 ps）。10 倍ごとに切り替える
         // （スライダーを少し動かすたびにエンジンを作り直さないため）。1 µs/秒 より速い所は 1 ns のまま（追いつかなければ、自動で粗くなる）
-        const tickFor = (x) => BOARD.tickNs ?? 10 ** Math.max(-2, Math.min(0, Math.round(x + 6)));     // 刻みを固定する基板（アナログ）は、どの段でも同じ刻み
+        const tickFor = (x) => BOARD.mixed ? Math.min(BOARD.tickNs, Math.max(100, 10 ** Math.round(x + 6))) :      // 個別部品の基板: 1 秒に 1000 刻みまで細かくする（100 ns より細かくしても、見えるものは変わらない）
+            BOARD.tickNs ?? 10 ** Math.max(-2, Math.min(0, Math.round(x + 6)));     // 刻みを固定する基板（アナログ）は、どの段でも同じ刻み
         let scaleX = 0, wantTick = null;
         ui['scale-steps'].innerHTML = STEPS.map((st, i) => `<button data-i='${i}' title='画面の 1 秒 = 回路内の ${st.label}（${st.sub}）' class='rounded-lg py-2 font-semibold ring-1 ring-slate-900/10'>${st.label}</button>`).join('');
         const stepButtons = [...ui['scale-steps'].children];
@@ -2310,12 +2389,12 @@
                 ui['board-status'].classList.remove('hidden');
             }
         };
-        pcb.footprints.filter(f => circuit.switches.includes(f.ref)).sort((a, b) => a.ref.localeCompare(b.ref, 'en', { numeric: true })).forEach((fp, k) => {
+        pcb.footprints.filter(f => PacketSim.kindOf(f) === 'switch').sort((a, b) => a.ref.localeCompare(b.ref, 'en', { numeric: true })).flatMap(fp => PacketSim.switchUnits(fp).filter(u => circuit.switches.includes(u.name)).map(u => ({ fp, u }))).forEach(({ fp, u }, k) => {
             const btn = document.createElement('button');
             // キーの割り当ては BOARD.keys（スイッチの値 → キー）。無ければ値の頭文字
-            const sw = { ref: fp.ref, label: fp.value, btn, toggle: (BOARD.toggle ?? []).includes(fp.value), latched: false,
-                key: (BOARD.keys?.[fp.value] ?? fp.value[0]).toLowerCase() };
-            btn.id = `btn-${fp.value.toLowerCase()}`;
+            const sw = { ref: u.name, label: u.label || u.name, btn, toggle: u.slide || (BOARD.toggle ?? []).includes(fp.value), latched: false,
+                key: (BOARD.keys?.[fp.value] ?? (u.name === fp.ref && fp.value ? fp.value[0] : String((k + 1) % 10))).toLowerCase() };
+            btn.id = `btn-${sw.label.toLowerCase()}`;
             btn.title = `${sw.key.toUpperCase()} キー: 押している間だけ ${fp.value} が入る。` + (sw.toggle ? 'クリック: 0 / 1 を切り替える' : 'クリック: 押している間だけ。Shift + クリック: 押したまま');
             btn.className = `flex-1 min-w-[4.5rem] rounded-lg py-1.5 text-xs font-semibold ring-1 ${SW_STYLE[k % 2]}`;
             btn.onpointerdown = (e) => {
@@ -2326,7 +2405,8 @@
             btn.onpointerup = btn.onpointercancel = () => { if (!sw.toggle && !sw.latched) setSwitch(sw, false); };
             ui.switches.append(btn);
             swButtons.push(sw);
-            setSwitch(sw, false);
+            sw.latched = (BOARD.on ?? []).includes(sw.ref);          // はじめから入れておくスイッチ（電源のスイッチ）
+            setSwitch(sw, sw.latched);
         });
         // キーボード: 割り当てたキー（または数字キー 1, 2, ...）を押している間だけ、そのスイッチが入る。複数のキーを同時に押せる
         const swOfKey = (e) => {
@@ -2377,7 +2457,7 @@
         }
         window.__sim = { loseDevice: () => device.destroy(), state: () => ({ busy, playing, recovering, hasEngine: !!eng, simNs }) };   // 調査用
         try { await initGpu(); await startEngine(); }
-        catch (e) { showError(`WebGPU を使えません: ${e.message}`); console.warn(e); }
+        catch (e) { showError(e.message.startsWith('この回路は') ? e.message : `WebGPU を使えません: ${e.message}`); console.warn(e); }
     </script>
 </body>
 </html>

@@ -162,10 +162,12 @@
     // 設定の parts（KiCad のアドオンの基板化が決める）: { 参照: { value: 'TA75558P' } } で値を差し替え、{ drop: true } で計算から外す。
     // 外した部品は値の頭に「外した:」を付ける（モデルの別名は頭から合わせるので、どれにも合わなくなる）。足は配線として残る
     function applyParts(pcb, parts) {
-        const done = [];
+        const done = [], hasCpu = pcb.footprints.some(f => kindOf(f) === 'cpu');
         for (const fp of pcb.footprints) {
             const o = parts?.[fp.ref];
             if (!o) {
+                // マイコンや CPU の基板は、論理の計算（トランジスタの電圧は解かない）で動かす。電源を切り替える P チャネルの MOSFET は、つながったままとみなす
+                if (hasCpu && kindOf(fp) === 'fet') { const r = global.PacketSim.substitute(fp); if (r?.sim?.sim === 'short') { fp.simRule = r.sim; done.push(`${fp.ref} (${fp.value}): ${r.why}`); } continue; }
                 // 設定に無い部品は、組み込みの置き換えの表（sim/packet_sim.js の PART_SUBSTITUTES）で決まれば、それで代える
                 // sim の決まり（抵抗に置き換える、電源にする、載せない、など）は計算のときだけ当てる（index.html。絵は元のまま）
                 const r = kindOf(fp) === 'unsupported' ? global.PacketSim?.substitute?.(fp) : null;      // 決まりで決まらない部品だけ
@@ -234,21 +236,10 @@
     const isGndName = (n) => /^(GND|GNDD|GNDA|DGND|AGND|VSS|0V|Earth)$/i.test(bare(n));
     const isVddName = (n) => /^(\+5V|\+5VD|VCC|VDD|\+VCC|5V)$/i.test(bare(n));
     const isAutoNet = (n) => !n || /^(\/)?(unconnected-|Net-\(|N\$)/i.test(n);
-    // addComponents（sim/packet_sim.js）と同じ順で、部品が計算の何になるかを見る
+    // 部品が計算の何になるか（決まりは sim/packet_sim.js の kindOf。回路を組み立てるときと同じもの）
     function kindOf(fp) {
         if (fp.simRule) return fp.simRule.sim === 'cap' ? 'cap' : 'table';      // 組み込みの表の sim の決まり（計算のときに置き換える）
-        const lib = libName(fp), M = global.PacketSim?.modelOf(fp.value);
-        if (/^(C_|CP_)/.test(lib)) return 'cap';
-        if (/^Potentiometer/i.test(lib)) return 'pot';
-        if (lib.startsWith('D_')) return 'diode';
-        if (M?.analog === 'opamp') return 'opamp';
-        if (lib.startsWith('R_')) return 'resistor';
-        if (/2N7000/i.test(fp.value) || lib.startsWith('TO-92')) return 'nmos';
-        if (lib.startsWith('LED_')) return 'led';
-        if (lib.startsWith('SW_')) return 'switch';
-        if (M) return M.kind ? 'cpu' : 'ic';
-        if (/Jack|PinHeader|PinSocket|Conn|Connector|TestPoint|MountingHole|Fiducial|Logo|Jumper|Battery/i.test(fp.lib)) return 'connector';
-        return 'unsupported';
+        return global.PacketSim.kindOf(fp);
     }
     // ネットの名前をそろえる（計算は /GND を 0 V、/VDD を電源の電圧の一定の接点にする）。同じ名前がすでにあるときは変えない
     function normalizeNets(pcb, withVdd) {
@@ -261,17 +252,93 @@
         for (const o of all) if (map[o.net]) o.net = map[o.net];
         return map;
     }
+    // 電圧を正しく解く必要のある基板か（CPU が無く、速い発振器も無く、トランジスタや 555、リレーなどが載っている。または電源が 5 V でない、コンデンサで時間を作っている）。
+    // そうでなければ（74 の IC だけの基板など）、論理の速い版で動かす
+    function isMixed(fps, kinds) {
+        if (kinds.includes('cpu') || fps.some(f => f.simRule?.sim === 'xtal' || /^OSC_/.test(f.value))) return false;
+        if (kinds.some(k => ['bjt', 'fet', 'relay', 'opto', 'sensor', 'bridge', 'pot', 'opamp', 'load', 'diode', 'seg7'].includes(k))) return true;
+        const K = global.PacketSim.IC_KIND, isIc = (f, i) => kinds[i] === 'ic';
+        if (fps.some((f, i) => isIc(f, i) && [K.TMR, K.COMP].includes(global.PacketSim.modelOf(f.value)?.kind))) return true;
+        if (fps.some((f, i) => isIc(f, i) && ['cmos4000', 'uln'].includes(global.PacketSim.modelOf(f.value)?.elec))) return true;
+        const volts = fps.filter(f => f.pads.length === 2 && /Battery|Jack|Conn|PinHeader|Terminal/i.test(f.lib)).map(f => global.SimParts.voltOf(f.value)).concat(fps.flatMap(f => f.pads.map(p => railVolt(p.net)))).filter(v => v > 0);
+        if (volts.some(v => v !== 5)) return true;
+        const rail = (n) => isGndName(n) || isVddName(n);
+        if (fps.some((f, i) => kinds[i] === 'cap' && global.PacketSim.parseCap(f.value) >= 1000 && f.pads.some(p => p.net && !rail(p.net)))) return true;
+        return !kinds.some(k => k === 'ic' || k === 'nmos') && kinds.some(k => k === 'led');       // LED と抵抗とスイッチだけの基板
+    }
+    // 電圧の書いてあるネットの名前（+9V、12V、+3V3、+3.3V）→ 電圧。VCC、VDD、VBAT などは 0（電圧は分からないが電源）、ほかは null
+    function railVolt(net) {
+        const n = bare(net).toUpperCase(), m = /^\+?(\d+(?:\.\d+)?)V(\d)?[A-Z]?$/.exec(n);
+        if (m) return m[2] ? parseFloat(`${m[1]}.${m[2]}`) : parseFloat(m[1]);
+        return /^(\+?VCC|\+?VDD|\+?VBAT|\+?BATT|V\+|VIN|VPP|\+)$/.test(n) ? 0 : null;
+    }
+    // 電源を探して、電圧を掛ける道具にする。電池・DC ジャック・電圧を書いた 2 本足のコネクタ、それが届かないところは、+9V や VCC という名前のネット
+    function supplies(pcb, kinds, renamed) {
+        const fps = pcb.footprints, out = [], P = global.PacketSim, volt = global.SimParts.voltOf;
+        const src = fps.map((f, i) => {
+            if (kinds[i] !== 'connector') return null;
+            const jack = /BarrelJack|DC_?Jack|Jack_DC|PowerJack/i.test(f.lib), bat = /Battery/i.test(f.lib), pads = f.pads.filter(p => p.net);
+            const nets = [...new Set(pads.map(p => p.net))], v = volt(f.value) ?? (nets.some(isGndName) ? nets.map(railVolt).find(x => x > 0) : null) ?? null;
+            if (nets.length < 2 || !(jack || bat || nets.length === 2 && new Set(f.pads.map(p => p.num)).size === 2 && v)) return null;
+            const by = (re) => pads.find(p => re.test(String(p.func ?? '')));
+            let minus = pads.find(p => p.net === '/GND') ?? by(/^(-|MINUS|NEG|GND|SLEEVE)/i) ?? pads.find(p => p.num === '2'), plus = pads.find(p => p.net !== minus?.net && /^(\+|PLUS|POS|TIP)/i.test(String(p.func ?? ''))) ?? pads.find(p => p.net !== minus?.net && p.num === '1') ?? pads.find(p => p.net !== minus?.net);
+            return plus && minus ? { f, plus: plus.net, minus: minus.net, v: v ?? (jack ? 9 : bat ? 3 : 5), jack } : null;
+        }).filter(Boolean);
+        const all = [...fps.flatMap(f => f.pads), ...pcb.tracks, ...pcb.vias, ...pcb.zones];
+        // GND という名前のネットが無ければ、電池のマイナスを 0 V にする
+        if (!all.some(o => o.net === '/GND') && src.length) {
+            const n = src[0].minus;
+            for (const o of all) if (o.net === n) o.net = '/GND';
+            for (const x of src) for (const k of ['plus', 'minus']) if (x[k] === n) x[k] = '/GND';
+            renamed[n] = '/GND';
+        }
+        const add = (net, minus, v, at) => { if (net !== '/GND' && !out.some(x => x.net === net)) out.push({ ref: out.length ? `PSU${out.length + 1}` : 'PSU', kind: 'dc', at, net, netMinus: minus, dc: v, r: 0.0002, label: `直流電源 ${v} V` }); };
+        for (const x of src) add(x.plus, x.minus, x.v, x.f.ref);
+        // 電源から、スイッチやダイオード、レギュレーターなどを通って電気の届くネット
+        const reach = new Set(out.map(x => x.net)), through = fps.filter((f, i) => !['ic', 'cpu', 'opamp', 'connector', 'cap'].includes(kinds[i]));
+        for (let more = true; more;) { more = false; for (const f of through) { const n = f.pads.map(p => p.net).filter(x => x && x !== '/GND'); if (n.some(x => reach.has(x))) for (const x of n) if (!reach.has(x)) { reach.add(x); more = true; } } }
+        const regOut = new Set(fps.map(f => (f.simRule?.sim === 'reg' ? P.regOf(f)?.out?.net : null)).filter(Boolean));
+        for (const n of new Set(fps.flatMap(f => f.pads.map(p => p.net)))) { const v = railVolt(n); if (v !== null && !reach.has(n) && !regOut.has(n)) add(n, '/GND', v || 5, bare(n)); }
+        return out;
+    }
+    // 1 刻みの長さ [ns]: いちばん速い「抵抗 × コンデンサ」の 30 分の 1（1〜33 µs）
+    function mixedTick(fps, kinds, rails) {
+        let tau = Infinity;
+        fps.forEach((c, i) => {
+            const pf = kinds[i] === 'cap' ? global.PacketSim.parseCap(c.value) : 0, nets = c.pads.map(p => p.net).filter(n => n && n !== '/GND' && !rails.has(n) && railVolt(n) === null);
+            if (!(pf >= 100) || !nets.length) return;
+            fps.forEach((r, j) => { if (kinds[j] === 'resistor' && r.pads.some(p => nets.includes(p.net)) && !(c.pads.every(p => r.pads.some(q => q.net === p.net)))) { const k = global.PacketSim.parseValue(r.value); if (k >= 0.5) tau = Math.min(tau, k * pf); } });
+        });
+        return Math.max(1000, Math.min(33000, Math.round(tau / 30 / 1000) * 1000 || 1000));
+    }
+    // 電源のスイッチ（電源のネットにじかにつながる、切り替え式のスイッチ）は、はじめから入れておく
+    function powerSwitches(fps, kinds, rails) {
+        const on = [];
+        fps.forEach((f, i) => {
+            if (kinds[i] !== 'switch') return;
+            for (const u of global.PacketSim.switchUnits(f)) {
+                const [a, b, c] = u.pins.map(n => f.pads.find(p => p.num === n)?.net), live = (n) => n && !/unconnected-/.test(n);
+                if (u.slide && live(a) && live(b) && !live(c) && (rails.has(a) || rails.has(b))) on.push(u.name);
+            }
+        });
+        return on;
+    }
     function infer(pcb, name, text) {
         const fps = pcb.footprints;
         const kinds = fps.map(kindOf);
         const has = (...k) => kinds.some(x => k.includes(x));
-        const analog = has('cap', 'pot', 'diode', 'opamp') && !has('ic', 'cpu', 'nmos', 'switch');
-        const renamed = normalizeNets(pcb, !analog);
+        const audioJack = fps.some(f => /Jack_(3\.5|6\.35)mm|AudioJack|Jack_.*(Mono|Stereo)/i.test(f.lib));
+        // 音の基板（ジャックに発生器を当て、オシロで見る）
+        const analog = has('cap', 'pot', 'diode', 'opamp') && !has('ic', 'cpu', 'switch', 'relay', 'seg7') && (audioJack || !has('nmos') && has('opamp') && !has('bjt', 'fet', 'led', 'sensor', 'load'));
+        const mixed = !analog && isMixed(fps, kinds);
+        const renamed = normalizeNets(pcb, !analog && !mixed);
+        const sources = mixed ? supplies(pcb, kinds, renamed) : [];
         const title = /\(title\s+"((?:[^"\\]|\\.)*)"/.exec(text)?.[1] || name.replace(/\.kicad_pcb(\.js)?$/i, '');
         const unsupported = fps.filter((f, i) => kinds[i] === 'unsupported').map(f => `${f.ref}（${f.value}）`);
         const counts = {};
         kinds.forEach(k => { counts[k] = (counts[k] ?? 0) + 1; });
-        const notes = [];
+        const notes = fps.map(f => global.SimParts?.pinoutNote(f)).filter(Boolean);       // 足の並びが実物と違う、は、いちばん先に出す
+        for (const a of Object.keys(renamed)) if (bare(a) === bare(renamed[a])) delete renamed[a];
         if (Object.keys(renamed).length) notes.push(`ネットの名前をそろえた: ${Object.entries(renamed).map(([a, b]) => `${bare(a)} → ${bare(b)}`).join('、')}`);
         if (unsupported.length) notes.push(`計算に入らない部品（モデルが無い。足は配線としてだけ扱う）: ${unsupported.join('、')}`);
         // azimuth 322: KiCad で描いた基板を、KiCad の画面と同じ向き（基板の下の辺が手前）に見る。サンプルの 8088 と Uno も同じ
@@ -280,7 +347,8 @@
         if (!analog) {
             // 出力の欄: LED を光らせているネット（LED の GND でない側）。無ければ、名前のついたネットを 4 本まで
             // LED の手前に抵抗が 1 本だけあれば、その先（LED を駆動しているネット）を出す。抵抗の先が電源（吸い込み型の LED のアノード側）なら、その側は出さない
-            const power = (n) => !n || n === '/GND' || n === '/VDD';
+            const rails = new Set(sources.map(x => x.net));
+            const power = (n) => !n || n === '/GND' || n === '/VDD' || rails.has(n) || mixed && railVolt(n) !== null;
             const resistors = fps.filter((f, i) => kinds[i] === 'resistor');
             const driver = (n) => {
                 const rs = resistors.filter(r => r.pads.some(p => p.net === n));
@@ -294,6 +362,18 @@
             const natural = (a, b) => a.localeCompare(b, 'en', { numeric: true });
             const outputs = [...new Set(ledNets.length ? ledNets : named)].map(bare).sort(natural).slice(0, 8);
             const cpu = has('cpu');
+            if (mixed) {
+                // 名前の付いたネットが無ければ、LED を光らせている所を、LED の名前で出す
+                const outputLabels = {};
+                if (!outputs.length) fps.forEach((f, i) => {
+                    if (kinds[i] !== 'led' || outputs.length >= 4) return;
+                    const n = f.pads.map(p => p.net).find(x => !power(x));
+                    if (n && !outputs.includes(bare(n))) { outputs.push(bare(n)); outputLabels[bare(n)] = f.ref; }
+                });
+                if (!sources.length) notes.push('電源が見つからない（電池、DC ジャック、+9V や VCC という名前のネットのどれかがあると、そこに電圧を掛ける）');
+                return { ...base, note: notes.join('。'), outputs, outputLabels, waveMaxNs: 0, mixed: true, prepare: 'analog', instruments: sources, supply: Math.max(0, ...sources.map(x => x.dc)) || 5,
+                    tickNs: mixedTick(fps, kinds, rails), solveMaxNs: 33000, noSkip: true, maxStep: 0.5, scale: 0, pots: {}, potLabels: {}, on: powerSwitches(fps, kinds, rails) };
+            }
             if (!fps.some(f => f.pads.some(p => p.net === '/VDD'))) notes.push('電源のネット（+5V、VCC、VDD）が見つからない。電源の電圧が掛からないので、IC やトランジスタは動かない');
             // waveMaxNs: 0 = 配線の遅延は解かない（1 ネット = 1 接点）。手で引いた基板は、線の端がパッドの真ん中に無い、ベタでつながる、などで
             // 銅箔の形からつながりを正しく取れないことがある。ネットでつなぐ集中定数なら、つながり方は KiCad のネットのとおりになる

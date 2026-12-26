@@ -129,7 +129,8 @@
   - 中身の注意: アナログの部品のある塊は、ニュートン法で求めた電圧そのものを状態にする（ほかの塊は電荷の足し引き）。大きなコンデンサや内部抵抗の小さい電圧源は、1 刻みに接点の浮遊容量（2 pF）の何百万倍もの電荷を出し入れするので、足し引きの残りで電圧を決めると、単精度の丸めで数 V ずれた。
 - パスコン（IC の電源の足のそばに置くもの）は、今も IC の一部として持たせている（74HC などの `cVcc`）。基板のコンデンサとしては載せない。
 - DIP でない実物を DIP で代用しているもの: `FT245RL`（実物は SSOP-28。`DIP28` に載せ、足の番号は実物と同じ）、`SDCARD`（`DIP8`。足の番号はカードの端子と同じ: 1 = CS、2 = DI、3 = GND、4 = VDD、5 = CLK、7 = DO）、`PIC_1kHz`（8 ピンの PIC が出す 1 kHz の方形波だけをまねたもの。2 番 = 出力）。
-- シミュレータは、部品をフットプリントの名前と値で見分ける（`sim/packet_sim.js` の `addComponents`）。抵抗は `R_`、LED は `LED_`、スイッチは `SW_`、2N7000 は `TO-92`、IC は値が `IC_MODELS` にあるもの。
+- シミュレータは、部品をフットプリントの名前と値で見分ける（`sim/packet_sim.js` の `addComponents`）。抵抗は `R_`、LED は `LED_`、スイッチは `SW_`、IC は値が `IC_MODELS` にあるもの。トランジスタ、センサー、リレー、7 セグ、鳴り物は値で決まる（`sim/parts_db.js` の表）。決まりは `PacketSim.kindOf` の 1 か所で、画面（`ui/boards.js`）も同じものを使う。
+- **トランジスタなどを足すときは `sim/parts_db.js` の表に 1 行**（型番の正規表現、極性、実物の足の並び、hFE など）。74 と 4000 の IC は `sim/logic_db.js`（組み合わせは表を作る関数、状態のあるものは WGSL の短い式を 1 つ。式の中の `B(n)` = 入力 n、`UP(n)` / `DN(n)` = 立ち上がり / 立ち下がり、`q` `r` = 状態、`o` = 出力、`en` = 有効な出力）。足したら `node tools/export_catalog.js`、`python -I tools/check_pinout.py`（KiCad のライブラリと足を照合）、`tools/check_parts.js`。
 
 ## 4. 基板の定義を書く（`tools/gen_dff.py`）
 
@@ -506,7 +507,7 @@ python tools/net2board.py board.net work/board.js --name MY_BOARD
 `work/board.js` を式の中で読み込み、`footprints` を `PacketSim.buildCircuit({ footprints, tracks: [], vias: [], zones: [] }, …)` に渡す。見本は `tools/check_cf_ide.js`（8088 のボードで、CF カードの True IDE の配線を確かめる式）。
 
 - 電源のネットは `/VDD` と `/GND` に付け替わる（`--vdd`、`--gnd` で元の名前を指定。既定は `+5V` と `GND`）。
-- 部品は「値」が `IC_MODELS` にあるものと、フットプリントが `R_`・`LED_`・`SW_`・`TO-92` で始まるものだけが回路に入る。ほかは式の側で外す（外した数を結果に出す）。
+- 部品は「値」が `IC_MODELS` にあるものと、フットプリントが `R_`・`LED_`・`SW_` で始まるもの、`sim/parts_db.js` の表で決まるものだけが回路に入る。ほかは式の側で外す（外した数を結果に出す）。
 - モデルの無い CPU は `BUS8088`（バスサイクルを流す部品）で、クロックを作る回路は発振器で、式の中で置き換える。置き換えたものは結果に書く。
 - KiCad 10 のネットリストは、足の名前の後ろに番号が付く（`G_1`）。式の側で外している。
 - つながっていない CMOS の入力は 0 V のままになる。`CFCARD` だけは、カードの中のプルアップ（500 kΩ）を持たせてあるので High になる。

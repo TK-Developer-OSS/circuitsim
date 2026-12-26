@@ -65,6 +65,11 @@
         if (rect) { const [x0, y0] = pt(rect, 'start'), [x1, y1] = pt(rect, 'end'); return { x0, y0, x1, y1 }; }
         const segs = [...on('gr_line').map(l => [pt(l, 'start'), pt(l, 'end')]),
             ...on('gr_arc').map(a => [pt(a, 'start'), ...arcPoints(pt(a, 'start'), pt(a, 'mid'), pt(a, 'end'))])];
+        if (!segs.length) {              // 外形をまだ描いていない基板: パッドの全部が入る四角（余白 5 mm）
+            const xs = [], ys = [];
+            for (const fp of children(root, 'footprint')) { const [x, y] = pt(fp, 'at'), rot = num(child(fp, 'at')[3] ?? 0); for (const p of children(fp, 'pad')) { const [rx, ry] = rotate(...pt(p, 'at'), rot); xs.push(x + rx); ys.push(y + ry); } }
+            return xs.length ? { x0: Math.min(...xs) - 5, y0: Math.min(...ys) - 5, x1: Math.max(...xs) + 5, y1: Math.max(...ys) + 5 } : { x0: 0, y0: 0, x1: 100, y1: 100 };
+        }
         const near = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]) < 0.01;
         const outline = [...segs.shift()];
         while (segs.length) {

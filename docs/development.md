@@ -37,6 +37,7 @@ Which ones to run:
 |---|---|
 | Part models or the voltage-level engine | `test_sim.js`, `Bench.runCheck()`, `check_dff.js` |
 | Analog parts | `check_analog.js` |
+| Transistors, 555, relays, 74 / 4000 logic | `check_parts.js`, `check_mixed.js` (run `make_test_boards.mjs` first), `check_pinout.py` |
 | Z80 instructions | `check_z80.js`, `check_tizix.js`, `check_zexdoc.js` (about 20 minutes) |
 | 8088 instructions | `check_i88_ops.js` |
 | AVR instructions or peripherals | `check_avr.js`, `check_uno.js` |

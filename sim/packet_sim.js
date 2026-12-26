@@ -30,8 +30,12 @@
 (function packetSimFactory(global) {
     'use strict';
 
+    // 個別部品のデータ（sim/parts_db.js）と、74 / 4000 の表と状態機械（sim/logic_db.js）。先に読み込んでおく
+    const PARTS = global.SimParts ?? (typeof module !== 'undefined' && module.exports && typeof require === 'function' ? (require('./parts_db.js'), globalThis.SimParts) : null);
+    const LOGIC = global.SimLogic ?? (typeof module !== 'undefined' && module.exports && typeof require === 'function' ? (require('./logic_db.js'), globalThis.SimLogic) : null);
+
     // PIN = IC の端子（新エンジンだけが扱う）。6〜9 はアナログの素子（新エンジンの集中定数の版だけが扱う。式は sim/engine.js の TYPE の説明）
-    const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5, CAP: 6, VSRC: 7, OPGM: 8, OPOUT: 9 };
+    const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5, CAP: 6, VSRC: 7, OPGM: 8, OPOUT: 9, BJT: 10, PMOS: 11, CONTACT: 12 };
 
     // IC のモデル。中身は真理値表（LUT）と伝搬遅延だけ。端子ごとに簡単なアナログ特性を持つ（sim/engine.js の「IC」の説明）。
     //   inputs / outputs = パッド番号の並び。LUT の番地 = 入力のビット列（inputs の順に bit 0, 1, ...）、値 = 出力のビット列（outputs の順）
@@ -42,7 +46,7 @@
     const gate2 = (label, fn) => ({ label, vcc: '5', gnd: '3', elec: 'cmosLVC', inputs: ['1', '2'], outputs: ['4'], lut: lutOf(2, (x) => fn(x & 1, x >> 1) & 1) });
     const gate1 = (label, fn) => ({ label, vcc: '5', gnd: '3', elec: 'cmosLVC', inputs: ['2'], outputs: ['4'], lut: lutOf(1, (x) => fn(x) & 1) });
     // IC の種類（sim/engine.js のシェーダーと同じ番号）
-    const IC_KIND = { LUT: 0, LATCH: 1, ROM: 2, RAM: 3, OSC: 4, Z80: 5, FIFO: 6, SD: 7, XCV: 8, CF: 9, BUSM: 10, I88: 11, RAML: 12, POR: 13, AVR: 14 };
+    const IC_KIND = { LUT: 0, LATCH: 1, ROM: 2, RAM: 3, OSC: 4, Z80: 5, FIFO: 6, SD: 7, XCV: 8, CF: 9, BUSM: 10, I88: 11, RAML: 12, POR: 13, AVR: 14, SEQ: 15, TMR: 16, COMP: 17, RELAY: 18 };
     // 2 入力ゲート × 4 の 14 ピン（74HC00、74HC32）
     const quad = (label, fn) => ({ label, vcc: '14', gnd: '7', elec: 'cmosHC',
         inputs: ['1', '2', '4', '5', '9', '10', '12', '13'], outputs: ['3', '6', '8', '11'],
@@ -343,6 +347,10 @@
         '283': { vcc: '16', gnd: '8', inputs: ['5', '3', '14', '12', '6', '2', '15', '11', '7'], outputs: ['4', '1', '13', '10', '9'],
             lut: lutOf(9, (x) => bitsOf(x, 0, 4) + bitsOf(x, 4, 4) + ((x >> 8) & 1)) },
     };
+    // 状態を持つもの、出力を切れるもの、オープンコレクタなど（sim/logic_db.js）
+    const fromDb = (d) => ({ vcc: d.vcc, gnd: d.gnd, inputs: d.inputs, outputs: d.outputs, lut: d.lut, ...(d.seq ? { kind: IC_KIND.SEQ, variant: d.variant, stateWords: 3 } : {}),
+        ...(d.oc ? { oc: true } : {}), ...(d.schmitt ? { schmitt: true } : {}), ...(d.contacts ? { contacts: d.contacts, swOhm: d.swOhm } : {}), ...(d.over ? { over: d.over } : {}) });
+    for (const [n, d] of Object.entries(LOGIC?.T74 ?? {})) LOGIC74[n] ??= fromDb(d);
     // 系列の足の特性。代表の型番は東芝（TC74HC / TC74HCT）。東芝は LS の TTL を作っていないので、LS は TI の型番
     const FAMILY74 = {
         HC: { elec: 'cmosHC', part: (n) => `TC74HC${n}AP` },
@@ -351,8 +359,8 @@
     };
     for (const [n, def] of Object.entries(LOGIC74)) for (const [fam, F] of Object.entries(FAMILY74)) {
         const key = `74${fam}${n}`;
-        const { schmitt, ...rest } = def;
-        const over = { ...(F.over ?? {}), ...(schmitt ? { hyst: fam === 'LS' ? 0.4 : 0.45 } : {}) };
+        const { schmitt, over: own, ...rest } = def;
+        const over = { ...(F.over ?? {}), ...(own ?? {}), ...(schmitt ? { hyst: fam === 'LS' ? 0.4 : 0.45 } : {}) };
         if (IC_MODELS[key]) { IC_MODELS[key].part ??= F.part(n); continue; }
         IC_MODELS[key] = { label: key, ...rest, elec: F.elec, ...(Object.keys(over).length ? { elecOver: over } : {}), part: F.part(n) };
     }
@@ -362,6 +370,25 @@
         if (m && !M.part) M.part = m[1] === 'LS' ? `SN74LS${m[2]}N` : m[1] === 'AHC' ? `TC74VHC${m[2]}F` : `TC74${m[1]}${m[2]}AP`;
     }
     IC_MODELS.Z80.part = 'TMPZ84C00AP';
+    // 4000 シリーズ（CMOS、3〜18 V。しきい値は電源の半分。5 V では出力が弱く、LED は数 mA しか光らない）
+    for (const [n, d] of Object.entries(LOGIC?.T40 ?? {})) {
+        const { schmitt, over, ...rest } = fromDb(d);
+        IC_MODELS[n] ??= { label: n, ...rest, elec: 'cmos4000', elecOver: { ...(over ?? {}), ...(schmitt ? { hyst: 0.6 } : {}) }, part: `TC${n}BP` };
+    }
+    // 555 / 556（inputs = TRIG、THR、/RESET、CTRL を 1 個ぶんずつ。outputs = OUT、DIS）。CTRL の分圧の抵抗 3 本（rDiv [kΩ]）は、本物の抵抗として回路に入れる
+    const timer = (label, units, vcc, gnd, elec, rDiv) => ({ label, kind: IC_KIND.TMR, vcc, gnd, elec, inputs: units.flatMap(u => u.slice(0, 4)), outputs: units.flatMap(u => u.slice(4)), units, rDiv, lut: Uint32Array.of(units.length), stateWords: 1 });
+    const T555 = [['2', '6', '4', '5', '3', '7']], T556 = [['6', '2', '4', '3', '5', '1'], ['8', '12', '10', '11', '9', '13']];
+    Object.assign(IC_MODELS, {
+        NE555: timer('NE555', T555, '8', '1', 'bip555', 5), LMC555: timer('LMC555', T555, '8', '1', 'cmos555', 100),
+        NE556: timer('NE556', T556, '14', '7', 'bip555', 5), ICM7556: timer('ICM7556', T556, '14', '7', 'cmos555', 100),
+        // コンパレーター（出力は引き込むだけ）。inputs = +、− を 1 回路ぶんずつ
+        LM393: { label: 'LM393', kind: IC_KIND.COMP, vcc: '8', gnd: '4', elec: 'comp', oc: true, inputs: ['3', '2', '5', '6'], outputs: ['1', '7'], lut: Uint32Array.of(2), stateWords: 1 },
+        LM339: { label: 'LM339', kind: IC_KIND.COMP, vcc: '3', gnd: '12', elec: 'comp', oc: true, inputs: ['5', '4', '7', '6', '9', '8', '11', '10'], outputs: ['2', '1', '14', '13'], lut: Uint32Array.of(4), stateWords: 1 },
+        LM311: { label: 'LM311', kind: IC_KIND.COMP, vcc: '8', gnd: '4', elec: 'comp', oc: true, inputs: ['2', '3'], outputs: ['7'], lut: Uint32Array.of(1), stateWords: 1 },
+        // ダーリントンのアレイ（電源の足は無い。入力が約 1.4 V を超えると、出力を引き込む）
+        ULN2003: { label: 'ULN2003', vcc: '-', gnd: '8', elec: 'uln', oc: true, inputs: ['1', '2', '3', '4', '5', '6', '7'], outputs: ['16', '15', '14', '13', '12', '11', '10'], lut: lutOf(7, (x) => ~x & 127) },
+        ULN2803: { label: 'ULN2803', vcc: '-', gnd: '9', elec: 'uln', oc: true, inputs: ['1', '2', '3', '4', '5', '6', '7', '8'], outputs: ['18', '17', '16', '15', '14', '13', '12', '11'], lut: lutOf(8, (x) => ~x & 255) },
+    });
 
     // ---------------------------------------------------------------- オペアンプ（アナログ。真理値表ではなく、素子の組で表す）
     // 1 回路 = 隠れた接点 1 つ（位相補償の容量 cc）+ 入力段（gm、頭打ちの電流）+ 出力段（電源の内側に収め、出力抵抗で引く）+ 中の接点を電源の外へ出さないダイオード 2 本。
@@ -404,6 +431,10 @@
         [/^(HM|UM|KM|SRM|LH5?|CY|IS)?62256|^TC55257/, '62256'],
         [/^AS6C4008/, 'AS6C4008-55PCN'],
         [/^FT245R/, 'FT245RL'],
+        [/^(NE|LM|SE|SA|NA|MC1|UA|NJM|TA7|KA|XR|CA|UPC|HA17|SN)?555(?!\d)|^LM555|^MC1455|^TA7555|^UPC1555/, 'NE555'], [/^(LMC|TLC|ICM7|CSS|GLC|TS|XRL|NJU7)555|^ICM7555|^TLC551/, 'LMC555'],
+        [/^(NE|LM|SE|SA|NA|MC3|UA|NJM|KA|XR)?556(?!\d)|^MC3456/, 'NE556'], [/^(LMC|TLC|ICM7|TS)556|^ICM7556|^TLC552/, 'ICM7556'],
+        [/^(LM|NJM|KIA|BA10|UPC|KA)?(393|2903)(?!\d)|^LM293(?!\d)|^TA75393|^NJM2403/, 'LM393'], [/^(LM|NJM|KIA|BA10|UPC|KA)?(339|2901|239)(?!\d)|^TA75339/, 'LM339'], [/^(LM|NJM|KA)?311(?!\d)|^LM211/, 'LM311'],
+        [/^(ULN|ULQ|MC1|TD62|NCV1)?(2003|1413)(?!\d)|^TD62003|^TBD62003|^TPL7407|^SN7546[89]/, 'ULN2003'], [/^(ULN|ULQ)?2803|^TD62083|^TBD62083/, 'ULN2803'],
         [/^TA75558|^(NJM|JRC|RC|BA|UPC|KIA|MC|LA|NJU)?4558/, 'TA75558P'],
         [/^TA75072|^(TL|LF|NJM|KIA)07?2|^LF353|^TL082/, 'TA75072P'],
         [/^TA75358|^(LM|NJM|KIA|BA10|UPC)?358|^(LM|NJM)?2904/, 'TA75358P'],
@@ -413,7 +444,7 @@
         [/^TA75074|^(TL|LF|NJM)07?4|^LF347|^TL084/, 'TA75074P'],
     ];
     const DIODE_ALIASES = [[/^1S1588|^1N4148|^1N914|^1SS133|^1S2473|^1S1555/, '1S1588'], [/^1N400[1-7]/, '1N4001'], [/^1N60|^1N34|^OA9[01]|^1S34/, '1N60']];
-    const diodeOf = (value) => { const v = String(value ?? '').toUpperCase().replace(/\s+/g, ''); if (DIODES[v]) return DIODES[v]; for (const [re, k] of DIODE_ALIASES) if (re.test(v)) return DIODES[k]; return DIODES['1S1588']; };
+    const diodeOf = (value) => { const v = String(value ?? '').toUpperCase().replace(/\s+/g, ''); if (DIODES[v]) return DIODES[v]; for (const [re, k] of DIODE_ALIASES) if (re.test(v)) return DIODES[k]; return PARTS?.diodeOf(value) ?? DIODES['1S1588']; };
     const aliasNote = new Map();     // 値 → どのモデルで代えたか（画面の説明用）
     function modelOf(value) {
         if (value == null) return undefined;
@@ -421,6 +452,8 @@
         const v = String(value).toUpperCase().replace(/\s+/g, '');
         if (IC_MODELS[v]) return (IC_MODELS[value] = IC_MODELS[v]);
         for (const [re, key] of ALIASES) if (re.test(v)) { aliasNote.set(value, key); return (IC_MODELS[value] = IC_MODELS[key]); }
+        const n40 = LOGIC?.num4000(value);
+        if (n40) { aliasNote.set(value, n40); return (IC_MODELS[value] = IC_MODELS[n40]); }
         const m = /^[A-Z]{0,4}(?:74|54)([A-Z]{0,4}?)(\d{2,4})(?:[A-Z][A-Z0-9-]*)?$/.exec(v);
         if (!m || !SERIES74[m[1]]) return undefined;
         const [fam, faster] = SERIES74[m[1]];
@@ -499,6 +532,14 @@
             cIn: 4, cOut: 6,
             cVcc: 10000, rEsr: 0.001,
         },
+        // 4000 シリーズ（CMOS）。vthR > 0 なら、しきい値を電源の電圧に比例させる（vth と hyst は 5 V のときの値）
+        cmos4000: { vth: 2.5, vthR: 0.5, hyst: 0.3, tpd: 60, slew: 40, rHigh: 0.4, dropHigh: 0, rLow: 0.4, dropLow: 0, bidir: true, rIn: 1e5, vInOpen: 0, rClamp: 0.02,
+            iccH: 0.001, iccL: 0.001, vMin: 1.5, vSpan: 1.5, tauRef: 5, cIn: 5, cOut: 6, cVcc: 10000, rEsr: 0.001 },
+        // 555（バイポーラ）: 出力は 200 mA 級。High は電源より約 1.4 V 低い。DIS は引き込むだけ
+        bip555: { vth: 2.5, hyst: 0.1, tpd: 100, slew: 50, rHigh: 0.01, dropHigh: 1.4, rLow: 0.01, dropLow: 0.05, rIn: 1e5, vInOpen: 0, iccH: 5, iccL: 5, vMin: 2, vSpan: 1, tauRef: 5, cIn: 5, cOut: 10 },
+        cmos555: { vth: 2.5, hyst: 0.1, tpd: 100, slew: 30, rHigh: 0.1, dropHigh: 0, rLow: 0.03, dropLow: 0, bidir: true, rIn: 1e5, vInOpen: 0, iccH: 0.1, iccL: 0.1, vMin: 1, vSpan: 0.5, tauRef: 5, cIn: 5, cOut: 10 },
+        comp: { vth: 2.5, hyst: 0.1, tpd: 1000, slew: 50, rHigh: 0.03, dropHigh: 0, rLow: 0.03, dropLow: 0.05, rIn: 1e5, vInOpen: 0, iccH: 0.5, iccL: 0.5, vMin: 1.5, vSpan: 0.5, tauRef: 5, cIn: 5, cOut: 10 },
+        uln: { vth: 1.4, hyst: 0.1, tpd: 250, slew: 50, rHigh: 0.01, dropHigh: 0, rLow: 0.002, dropLow: 0.75, rIn: 4, vInOpen: 0, iccH: 0, iccL: 0, vMin: -1, vSpan: 0.5, tauRef: 5, cIn: 15, cOut: 10 },
         solver: {
             // 板寄せの反復を止める残差 [V]。ノードごとの「C·(V − V0) − 流れ込む電荷」÷ C で、確定後の電圧の誤差そのもの。
             // 電圧の変化量で止めると、強い素子（オン抵抗 2 Ω など）が小さなずれを数百倍にして確定してしまう
@@ -574,8 +615,51 @@
         return { total, r1: Math.max(min, total * r), r2: Math.max(min, total * (1 - r)) };
     }
 
+    // LED の n·kT/q [V]。青や白（3 V 前後）は、なだらかにする: 実物もそうで、計算の式（50 倍から先は直線）の中にも収まる
+    const ledNvt = (vf, opt) => Math.max(opt.led.n * 0.025852, vf / 45);
     const libName = (fp) => fp.lib.split(':')[1] ?? fp.lib;
     const isConnector = (fp) => /PinHeader|Conn/i.test(fp.lib);
+
+    // 部品 1 個が、計算の何になるか（画面の説明 ui/boards.js、アドオンの対応部品の一覧 tools/export_catalog.js も、これを使う）
+    //   cap pot sensor diode bridge opamp resistor bjt fet nmos led rgb seg7 switch relay opto load reg ic cpu connector unsupported、nc = 計算に要らない（置いてあるだけ）
+    function kindOf(fp) {
+        const lib = libName(fp), full = String(fp.lib ?? ''), v = String(fp.value ?? '').toUpperCase().replace(/\s+/g, '');
+        if (fp.src) return 'source';
+        if (fp.reg) return 'reg';
+        if (/^外した:/.test(fp.value)) return /PinHeader|Conn/i.test(full) ? 'connector' : 'unsupported';
+        if (/^(C_|CP_)/.test(lib)) return 'cap';
+        if (/^Potentiometer/i.test(lib)) return 'pot';
+        const two = new Set(fp.pads.map(p => p.num)).size === 2;
+        if (two && PARTS?.sensorOf(/^R_(Axial|\d|MELF|Array)/.test(lib) ? '' : fp.value, full)) return 'sensor';
+        if (/Diode_Bridge/i.test(full)) return 'bridge';
+        if (/^D_/.test(lib)) return 'diode';
+        const M = modelOf(fp.value);
+        if (M?.analog === 'opamp') return 'opamp';
+        if (/^R_/.test(lib)) return 'resistor';
+        const three = /TO-|SOT-|SC-\d|TSOT|TO_/i.test(lib) || fp.pads.some(p => /^[BCEGDS]\d?$/.test(p.func ?? ''));
+        if (three && PARTS) {
+            if (/2N7000/.test(v) || PARTS.fetOf(v)?.base) return 'nmos';
+            if (PARTS.bjtOf(v)) return 'bjt';
+            if (PARTS.fetOf(v)) return 'fet';
+        } else if (/2N7000/.test(v)) return 'nmos';
+        if (/^LED_/.test(lib)) return fp.pads.filter(p => /^[RGB][AK]$/i.test(p.func ?? '')).length >= 3 ? 'rgb' : fp.pads.length > 3 && !/_\d+_/.test(lib) ? 'unsupported' : 'led';
+        if (PARTS?.seg7Of(fp.value, full, fp.pads)) return 'seg7';
+        if (/^SW_/.test(lib)) return 'switch';
+        if (PARTS?.relayOf(fp.value, full, fp.pads)) return 'relay';
+        if (fp.pads.length >= 4 && fp.pads.length <= 8 && /DIP|SO|SMDIP/i.test(lib) && PARTS?.optoOf(fp.value)) return 'opto';
+        if (M) return M.kind && M.kind !== IC_KIND.SEQ && M.kind < IC_KIND.TMR ? 'cpu' : 'ic';
+        if (two && PARTS?.loadOf(fp.value, full)) return 'load';
+        if (/Jack|PinHeader|PinSocket|Conn|Connector|TerminalBlock|TestPoint|MountingHole|Fiducial|Logo|Jumper|Battery|Screw|Heatsink/i.test(full)) return 'connector';
+        return 'unsupported';
+    }
+    // スイッチの中の「1 組」。[{ name = 操作の名前（参照。2 組以上あれば参照.番号）, pins = [共通, 押したときの相手, 離しているときの相手], slide }]
+    function switchUnits(fp) {
+        const lib = libName(fp), v = String(fp.value ?? ''), nums = [...new Set(fp.pads.map(p => p.num))].filter(n => /^\d+$/.test(n)).map(Number).sort((a, b) => a - b), n = nums.length;
+        const slide = /Slide|Toggle|SPDT|DPDT|DIP|Rocker|SS-?12|CuK_(OS|JS)|_E-?Switch_EG/i.test(lib + ' ' + v);
+        if (/DIP/i.test(lib) && n >= 4) return Array.from({ length: n / 2 }, (_, k) => ({ name: `${fp.ref}.${k + 1}`, label: `${v || fp.ref} ${k + 1}`, pins: [String(k + 1), String(n - k)], slide: true }));
+        if (slide && n >= 3) return Array.from({ length: n >= 6 ? 2 : 1 }, (_, k) => ({ name: k ? `${fp.ref}.${k + 1}` : fp.ref, label: k ? `${v} ${k + 1}` : v, pins: [String(3 * k + 2), String(3 * k + 3), String(3 * k + 1)], slide: true }));
+        return [{ name: fp.ref, label: v, pins: ['1', '2'], slide }];
+    }
 
     // 部品（抵抗・NMOS・スイッチ）を素子にする。padNode(fp, pad) でパッドが属するノード番号を返す
     // 返り値 = IC の一覧 [{ ref, model, pins: [{ num, role, bit, node, elem }] }]（role: 0 入力, 1 出力, 2 電源, 3 GND。elem = 素子の番号）
@@ -585,26 +669,136 @@
         // （画面は、伝搬の回路の部品の番号で、集中定数の計算の結果も読む）
         const hiddenParts = [];
         const gndRef = nodes.findIndex(n => n.fixed === 0);     // IC の端子の電流の「相手側」にする 0 V の固定ノード
+        const hidden = (fp, tag, c) => { nodes.push({ name: `${fp.ref}~${tag}`, net: `${fp.ref}~${tag}`, c, fixed: null, hidden: true }); return nodes.length - 1; };
+        // バイポーラトランジスタ 1 個 = 素子 3 つ（エバース・モルの輸送の形）: コレクタ → エミッタの電流（BJT。ベースの電圧で決まる）と、ベース → エミッタ、ベース → コレクタのダイオード。
+        // この順に続けて置く（DK 法の版は、うしろの 2 つのダイオードの電流から、はじめの 1 つの電流を出す）。ばらつき = 参照の名前で決まる ±4 %（対称な発振回路が、どちらかへ倒れて動き出すため）
+        const bjtElems = (fp, c, b, e, pol, is, hfe) => {
+            let h = 7; for (const ch of fp.ref) h = (h * 31 + ch.charCodeAt(0)) % 997;
+            const I = is * (1 + 0.08 * (h / 997 - 0.5)), nvt = 0.025852, s = pol === 'N' ? 1 : -1;
+            const D = (x, i) => ({ ref: fp.ref, type: TYPE.DIODE, from: s > 0 ? b : x, to: s > 0 ? x : b, gate: 0, is: i, nvt });
+            elements.push({ ref: fp.ref, type: TYPE.BJT, from: c, to: e, gate: b, p: [I, nvt, s] }, D(e, I / hfe), D(c, I / 4));
+            nodes[b].c += 10; nodes[c].c += 5;
+        };
+        const addBjt = (fp, d) => {
+            const t = PARTS.pinOf(fp, ['C', 'B', 'E'], d.pins), ok = (p) => p?.net;
+            if (!ok(t.B) && !ok(t.C) || !ok(t.E) && !ok(t.C)) return;
+            const n = (p, tag) => (ok(p) ? padNode(fp, p) : hidden(fp, tag, 5));      // つないでいない足は、浮いた接点にする
+            const c = n(t.C, 'c'), e = n(t.E, 'e');
+            let b = n(t.B, 'b');
+            if (d.r1) {             // 抵抗入り
+                const bi = hidden(fp, 'bi', 5);
+                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: b, to: bi, gate: 0, r: d.r1 });
+                if (d.r2) elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: bi, to: e, gate: 0, r: d.r2 });
+                b = bi;
+            }
+            if (d.dar) {            // ダーリントン: 1 段目のエミッタが 2 段目のベース
+                const m = hidden(fp, 'm', 20), h2 = Math.min(100, Math.sqrt(d.hfe));
+                bjtElems(fp, c, b, m, d.pol, d.is / 10, d.hfe / h2);
+                bjtElems(fp, c, m, e, d.pol, d.is, h2);
+                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: m, to: e, gate: 0, r: 10 });
+            } else bjtElems(fp, c, b, e, d.pol, d.is, d.hfe);
+        };
         for (const fp of pcb.footprints) {
             const pad = (n) => fp.pads.find(p => p.num === n && padNode(fp, p) !== undefined);
             const byFunc = (f) => fp.pads.find(p => p.func === f);
-            const lib = libName(fp);
+            const lib = libName(fp), what = kindOf(fp);
+            const bare = (...ps) => ps.some(p => !p || !p.net);      // ネットの無い足（つないでいない）があるか
             if (fp.src) {
                 // 外から当てる道具（直流の電源、正弦波の発生器）。足 '+' と '-'。src = { dc [V], amp [V], freq [Hz], r [kΩ] }
                 const s = fp.src;
                 elements.push({ ref: fp.ref, type: TYPE.VSRC, from: padNode(fp, pad('+')), to: padNode(fp, pad('-')), gate: 0, p: [s.r ?? 0.001, s.dc ?? 0, s.amp ?? 0, s.freq ?? 0] });
-            } else if (/^(C_|CP_)/.test(lib)) {
+            } else if (what === 'cap') {
+                if (bare(pad('1'), pad('2'))) continue;
                 elements.push({ ref: fp.ref, type: TYPE.CAP, from: padNode(fp, pad('1')), to: padNode(fp, pad('2')), gate: 0, p: [parseCap(fp.value)] });
-            } else if (/^Potentiometer/i.test(lib)) {
+            } else if (what === 'pot') {
+                if (bare(pad('2')) || bare(pad('1')) && bare(pad('3'))) continue;
                 const { r1, r2 } = potParts(fp.value, opt.pots?.[fp.ref] ?? 0.5);
-                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: padNode(fp, pad('1')), to: padNode(fp, pad('2')), gate: 0, r: r1, pot: 1 });
-                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: padNode(fp, pad('2')), to: padNode(fp, pad('3')), gate: 0, r: r2, pot: 2 });
-            } else if (lib.startsWith('D_')) {
+                if (!bare(pad('1'))) elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: padNode(fp, pad('1')), to: padNode(fp, pad('2')), gate: 0, r: r1, pot: 1 });
+                if (!bare(pad('3'))) elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: padNode(fp, pad('2')), to: padNode(fp, pad('3')), gate: 0, r: r2, pot: 2 });
+            } else if (what === 'sensor') {
+                if (bare(pad('1'), pad('2'))) continue;
+                const S = PARTS.sensorOf(fp.value, fp.lib);
+                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: padNode(fp, pad('1')), to: padNode(fp, pad('2')), gate: 0, r: PARTS.sensorR(S, opt.pots?.[fp.ref] ?? S.pos), pot: 3 });
+            } else if (what === 'diode') {
                 const d = diodeOf(fp.value), nvt = d.n * 0.025852;
-                const a = padNode(fp, byFunc('A') ?? pad('2')), k = padNode(fp, byFunc('K') ?? pad('1'));
+                const pa = byFunc('A') ?? pad('2'), pk = byFunc('K') ?? pad('1');
+                if (bare(pa, pk)) continue;
+                const a = padNode(fp, pa), k = padNode(fp, pk);
                 if (a !== undefined) nodes[a].c += d.cj;
                 elements.push({ ref: fp.ref, type: TYPE.DIODE, from: a, to: k, gate: 0, is: d.is, nvt });
-            } else if (modelOf(fp.value)?.analog === 'opamp') {
+                // ツェナー: 逆向きに、小さなダイオードと「ツェナー電圧の電池」を直列にする（カソード → 隠れた接点 → アノード）
+                if (d.vz) {
+                    const x = hidden(fp, 'z', d.cj);
+                    hiddenParts.push({ ref: fp.ref, type: TYPE.DIODE, from: k, to: x, gate: 0, is: 1e-6, nvt: 0.03 }, { ref: fp.ref, type: TYPE.VSRC, from: x, to: a, gate: 0, p: [d.rz, d.vz - 0.46, 0, 0], inner: true });
+                }
+            } else if (what === 'bridge') {
+                const P = (re) => fp.pads.find(p => re.test(String(p.func ?? '')) && p.net), plus = P(/^\+/), minus = P(/^-/), ac = fp.pads.filter(p => p !== plus && p !== minus && p.net);
+                if (bare(plus, minus) || ac.length < 2) continue;
+                for (const q of ac.slice(0, 2)) elements.push({ ref: fp.ref, type: TYPE.DIODE, from: padNode(fp, q), to: padNode(fp, plus), gate: 0, is: 5e-6, nvt: 1.9 * 0.025852 }, { ref: fp.ref, type: TYPE.DIODE, from: padNode(fp, minus), to: padNode(fp, q), gate: 0, is: 5e-6, nvt: 1.9 * 0.025852 });
+            } else if (what === 'bjt') {
+                addBjt(fp, PARTS.bjtOf(fp.value));
+            } else if (what === 'fet') {
+                const d = PARTS.fetOf(fp.value), t = PARTS.pinOf(fp, ['D', 'G', 'S'], d.pins);
+                if (bare(t.D, t.G, t.S)) continue;
+                const nd = padNode(fp, t.D), ng = padNode(fp, t.G), ns = padNode(fp, t.S), N = d.pol === 'N';
+                nodes[ng].c += d.ciss; nodes[nd].c += d.ciss / 4;
+                if (N) elements.push({ ref: fp.ref, type: TYPE.NMOS, from: nd, to: ns, gate: ng, vth: d.vth + (opt.vthMismatch?.[fp.ref] ?? 0), k: d.k, pad: ['D', 'S'] });
+                else elements.push({ ref: fp.ref, type: TYPE.PMOS, from: nd, to: ns, gate: ng, p: [d.vth, d.k] });
+                if (d.jfet) elements.push({ ref: fp.ref, type: TYPE.DIODE, from: ng, to: ns, gate: 0, is: 1e-11, nvt: 0.026 });
+                if (d.body) elements.push({ ref: fp.ref, type: TYPE.DIODE, from: N ? ns : nd, to: N ? nd : ns, gate: 0, is: 1e-8, nvt: 0.03 });
+            } else if (what === 'opto') {
+                const d = PARTS.optoOf(fp.value), A = pad(d.a), K = pad(d.k), C = pad(d.c), E = pad(d.e);
+                if (bare(A, K)) continue;
+                const light = { ref: fp.ref, type: TYPE.DIODE, from: padNode(fp, A), to: padNode(fp, K), gate: 0, is: 1e-10, nvt: 0.047 };
+                elements.push(light);
+                if (bare(C, E)) continue;
+                // 受光側 = ベースの足が無いトランジスタ。LED の電流 × 変換効率 ÷ hFE を、コレクタからベースへ流し込む
+                const b = hidden(fp, 'b', 20);
+                light.xfer = [padNode(fp, C), b, d.ctr / 200];
+                bjtElems(fp, padNode(fp, C), b, padNode(fp, E), 'N', 1e-11, 200);
+            } else if (what === 'relay') {
+                const d = PARTS.relayOf(fp.value, fp.lib, fp.pads), [A, Bp] = d.coil.map(pad);
+                if (bare(A, Bp)) continue;
+                const na = padNode(fp, A), nb = padNode(fp, Bp), at = ics.length;
+                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: na, to: nb, gate: 0, r: d.coilK });
+                ics.push({ ref: fp.ref, model: d.label, lut: Uint32Array.of(0), elec: opt.cmosHC, kind: IC_KIND.RELAY, stateWords: 1, param: d.volt, bulk: false, image: null, imageAt: 0,
+                    pins: [{ num: d.coil[0], role: 0, bit: 0, node: na, elem: -1 }, { num: d.coil[1], role: 0, bit: 1, node: nb, elem: -1 }] });
+                for (const [p, q, kind] of d.contacts) if (!bare(pad(p), pad(q))) elements.push({ ref: fp.ref, type: TYPE.CONTACT, from: padNode(fp, pad(p)), to: padNode(fp, pad(q)), gate: 0, p: [0.0002, at, kind === 'NO' ? 0 : 1] });
+            } else if (what === 'load') {
+                const d = PARTS.loadOf(fp.value, fp.lib), [P, Q] = fp.pads.filter((p, i, a) => p.net && a.findIndex(q => q.net === p.net) === i);
+                if (bare(P, Q)) continue;
+                elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: padNode(fp, P), to: padNode(fp, Q), gate: 0, r: d.r });
+                if (d.c) elements.push({ ref: fp.ref, type: TYPE.CAP, from: padNode(fp, P), to: padNode(fp, Q), gate: 0, p: [d.c] });
+            } else if (what === 'seg7') {
+                const d = PARTS.seg7Of(fp.value, fp.lib, fp.pads), com = d.com.map(pad).find(p => p?.net);
+                if (!com) continue;
+                const vf = PARTS.ledOf(fp.value)?.vf ?? opt.led.vf, nvt = ledNvt(vf, opt);
+                for (const [s, num] of Object.entries(d.segs)) {
+                    const p = pad(num);
+                    if (!p?.net) continue;
+                    const n = padNode(fp, p), c = padNode(fp, com), [a, k] = d.ca ? [c, n] : [n, c];
+                    nodes[a].c += opt.led.cj;
+                    elements.push({ ref: fp.ref, led: `${fp.ref}.${s}`, type: TYPE.DIODE, from: a, to: k, gate: 0, is: opt.led.iRef / Math.exp(vf / nvt), nvt });
+                }
+            } else if (what === 'rgb') {
+                const f = (re) => fp.pads.find(p => p.net && re.test(String(p.func ?? '').toUpperCase())), A = f(/^A$|^CA$|COM.*A/), K = f(/^K$|^CC$|^CK$|COM.*K/);
+                for (const [c, vf] of [['R', 2.0], ['G', 3.0], ['B', 3.1]]) {
+                    const pa = f(new RegExp(`^${c}A$`)) ?? A, pk = f(new RegExp(`^${c}K$`)) ?? K;
+                    if (!pa || !pk) continue;
+                    const a = padNode(fp, pa), k = padNode(fp, pk), nvt = ledNvt(vf, opt);
+                    nodes[a].c += opt.led.cj;
+                    elements.push({ ref: fp.ref, led: `${fp.ref}.${c}`, type: TYPE.DIODE, from: a, to: k, gate: 0, is: opt.led.iRef / Math.exp(vf / nvt), nvt });
+                }
+            } else if (what === 'reg') {
+                // 3 本足のレギュレーター: 「出したい電圧」の隠れた接点と、オペアンプの出力段。入力が足りなければ、落ちの分だけ低い電圧になる。電流は入力の足から取る
+                const { vin, out, ref, v, drop } = fp.reg;
+                if (bare(vin, out, ref)) continue;
+                const x = hidden(fp, 'ref', 100), n0 = padNode(fp, ref);
+                hiddenParts.push({ ref: fp.ref, type: TYPE.VSRC, from: x, to: n0, gate: 0, p: [0.001, v, 0, 0], inner: true },
+                    { ref: fp.ref, type: TYPE.OPOUT, from: padNode(fp, out), to: padNode(fp, vin), gate: x, d: gndRef, p: [0.0005, drop, 0] });
+            } else if (what === 'nc') {
+                /* 載せない */
+            } else if (what === 'opamp') {
                 const M = modelOf(fp.value), o = M.op;
                 const vp = padNode(fp, pad(M.vcc)), vn = padNode(fp, pad(M.gnd));
                 const gm = 2 * Math.PI * o.gbw * 1e-9 * o.cc, isl = o.sr * 1e-3 * o.cc;
@@ -620,29 +814,39 @@
                         { ref: fp.ref, unit: k + 1, type: TYPE.DIODE, from: vn, to: x, gate: 0, is: 1e-9, nvt: 0.026 });
                     nodes[ip].c += 5; nodes[im].c += 5; nodes[out].c += 5;      // 端子の容量
                 });
-            } else if (lib.startsWith('R_')) {
+            } else if (what === 'resistor') {
+                if (bare(pad('1'), pad('2'))) continue;
                 elements.push({ ref: fp.ref, type: TYPE.RESISTOR,
                     from: padNode(fp, pad('1')), to: padNode(fp, pad('2')), gate: 0, r: parseValue(fp.value) });
-            } else if (/2N7000/i.test(fp.value) || lib.startsWith('TO-92')) {
-                const d = padNode(fp, byFunc('D')), g = padNode(fp, byFunc('G')), s = padNode(fp, byFunc('S'));
+            } else if (what === 'nmos') {
+                const t = PARTS ? PARTS.pinOf(fp, ['D', 'G', 'S'], PARTS.fetOf(fp.value)?.pins ?? 'SGD') : { D: byFunc('D'), G: byFunc('G'), S: byFunc('S') };
+                if (bare(t.D, t.G, t.S)) continue;
+                const d = padNode(fp, t.D), g = padNode(fp, t.G), s = padNode(fp, t.S);
                 nodes[g].c += opt.nmos.cGate;
                 nodes[d].c += opt.nmos.cDrain;
                 elements.push({ ref: fp.ref, type: TYPE.NMOS, from: d, to: s, gate: g,
                     vth: opt.nmos.vth + (opt.vthMismatch?.[fp.ref] ?? 0), k: opt.nmos.k });
-            } else if (lib.startsWith('LED_')) {
-                const a = padNode(fp, byFunc('A')), k = padNode(fp, byFunc('K'));
-                const nvt = opt.led.n * 0.025852;                       // n·kT/q [V]
+            } else if (what === 'led') {
+                const pa = byFunc('A') ?? pad('2'), pk = byFunc('K') ?? pad('1');
+                if (bare(pa, pk)) continue;
+                const a = padNode(fp, pa), k = padNode(fp, pk), vf = PARTS?.ledOf(fp.value)?.vf ?? opt.led.vf;
+                const nvt = ledNvt(vf, opt);                       // n·kT/q [V]
                 nodes[a].c += opt.led.cj;
                 elements.push({ ref: fp.ref, type: TYPE.DIODE, from: a, to: k, gate: 0,
-                    is: opt.led.iRef / Math.exp(opt.led.vf / nvt), nvt });
-            } else if (lib.startsWith('SW_')) {
-                switches.push(fp.ref);
-                elements.push({ ref: fp.ref, type: TYPE.SWITCH,
-                    from: padNode(fp, pad('1')), to: padNode(fp, pad('2')),
-                    gate: switches.length - 1, r: opt.switchOn });   // gate = 操作ビット番号
-            } else if (modelOf(fp.value)) {
+                    is: opt.led.iRef / Math.exp(vf / nvt), nvt });
+            } else if (what === 'switch') {
+                // units = [[名前, 足, 足, 離したときにつながる足], ...]。gate = 操作ビット番号
+                for (const u of switchUnits(fp)) {
+                    if (u.pins.filter(n => pad(n)?.net).length < 2) continue;
+                    switches.push(u.name);
+                    const [a, b, nc] = u.pins.map(n => padNode(fp, pad(n)));
+                    if (a !== undefined && b !== undefined) elements.push({ ref: fp.ref, sw: u.name, type: TYPE.SWITCH, from: a, to: b, gate: switches.length - 1, r: opt.switchOn });
+                    if (a !== undefined && nc !== undefined) elements.push({ ref: fp.ref, sw: u.name, type: TYPE.SWITCH, from: a, to: nc, gate: switches.length - 1, r: opt.switchOn, nc: 1 });
+                }
+            } else if (what === 'ic' || what === 'cpu') {
                 // IC: 端子 1 本 = 素子 1 つ（端子の接点 → 0 V の固定ノード）。端子どうしは IC の中身を通して 1 刻み遅れでつながる
-                const model = modelOf(fp.value), el = { ...opt[model.elec], ...(model.elecOver ?? {}) };
+                const model = modelOf(fp.value), el = { ...opt[model.elec], ...(model.elecOver ?? {}), oc: model.oc ? 1 : 0 };
+                if (model.elec === 'cmos4000') { const q = 5 / Math.max(3, opt.supply ?? 5); el.rHigh *= q; el.rLow *= q; }      // 4000 の出力は、電源の電圧が高いほど強い
                 const ic = { ref: fp.ref, model: fp.value, lut: model.lut, elec: el, pins: [],
                     kind: model.kind ?? 0, stateWords: model.stateWords ?? 0, param: model.halfNs ?? 0,
                     bulk: !!model.bulk, image: model.image ?? null, imageAt: model.imageAt ?? 0 };
@@ -664,6 +868,12 @@
                         elements.push({ ref: fp.ref, pin: num, type: TYPE.PIN, from: node, to: gndRef, gate: 0 });
                     }
                     ic.pins.push(pin);
+                }
+                for (const [p, q, bit] of model.contacts ?? []) if (!bare(pad(p), pad(q))) elements.push({ ref: fp.ref, type: TYPE.CONTACT, from: padNode(fp, pad(p)), to: padNode(fp, pad(q)), gate: 0, p: [model.swOhm, ics.length, bit] });
+                if (model.kind === IC_KIND.TMR) for (const u of model.units) {       // CTRL の分圧（電源 → 5 kΩ → CTRL → 10 kΩ → GND）
+                    const cv = padNode(fp, pad(u[3])), v = padNode(fp, pad(model.vcc)), g = padNode(fp, pad(model.gnd));
+                    if (cv === undefined || v === undefined || g === undefined) continue;
+                    elements.push({ ref: fp.ref, type: TYPE.RESISTOR, from: v, to: cv, gate: 0, r: model.rDiv }, { ref: fp.ref, type: TYPE.RESISTOR, from: cv, to: g, gate: 0, r: 2 * model.rDiv });
                 }
                 ics.push(ic);
             }
@@ -1466,8 +1676,6 @@ fn run(@builtin(local_invocation_index) lid: u32) {
     //        'xtal' = 水晶。論理ゲートの入力と出力の間にあれば、その周波数の発振素子として入力の側を動かす。マイコンに付いたもの、周波数の読めないものは載せない
     //   why: 画面に出す理由（英語。訳は ui/i18n.js の辞書）
     const PART_SUBSTITUTES = [
-        { name: 'nmos', value: '^(BSS138|BSS123|BSN20|2N7002|BS170|BS108|2N7000|NX7002|DMN|MMBF170)', funcs: ['G', 'S', 'D'], to: '2N7000',
-          why: 'Small-signal N-channel MOSFET, simulated as a 2N7000' },
         { name: 'osc', lib: '^Oscillator:|Oscillator_DIP|_Oscillator', value: '^\\d+(\\.\\d+)?\\s*MHZ$', funcs: ['OUT'], to: 'osc',
           why: 'Oscillator can: square wave at the frequency in its value' },
         { name: 'cf', value: '^(CF.?CARD|COMPACT.?FLASH)', to: 'CFCARD', why: 'CompactFlash card (True IDE, 40-pin)' },
@@ -1477,8 +1685,8 @@ fn run(@builtin(local_invocation_index) lid: u32) {
           why: 'P-channel MOSFET power switch, assumed on (0.1 Ω between drain and source)' },
         { name: 'inductor', lib: '(^|:)(L_|Inductor|Ferrite|FB_)', sim: 'short', a: '1', b: '2', r: 0.5, why: 'Inductor or ferrite bead, simulated as 0.5 Ω' },
         { name: 'fuse', lib: '(^|:)Fuse', sim: 'short', a: '1', b: '2', r: 0.15, why: 'Fuse, simulated as 0.15 Ω' },
-        { name: 'cap', lib: 'CAP|Capacitor', value: '^\\d+(\\.\\d+)?[PNUµM]F?$', sim: 'cap', why: 'Capacitor (by its value)' },
-        { name: 'reg', value: '^(NCP1117|LM1117|AMS1117|LD1117|TLV1117|LP2985|LP2992|MCP1700|MCP1702|XC6206|LM78|L78|UA78|78L?\\d\\d)', sim: 'reg',
+        { name: 'cap', lib: 'CAP|Capacitor', value: '^\\d+(\\.\\d+)?[PNUµM]F?([-_/]?\\d+V)?$', sim: 'cap', why: 'Capacitor (by its value)' },
+        { name: 'reg', value: '^(NCP1117|LM1117|AMS1117|LD1117|TLV1117|LT1117|LP2985|LP2950|LP2992|MCP1700|MCP1702|XC6206|HT7[1-5]\\d\\d|(LM|L|UA|MC|NJM|TA|KA|KIA|UPC)?78[LMN]?\\d\\d|(LM|TA)?48[LM]?0\\d|LM317|LD33|TA48)', sim: 'reg',
           why: 'Voltage regulator, simulated as an ideal supply at its output voltage' },
         { name: 'crystal', lib: '^Crystal:|Crystal_|Resonator', sim: 'xtal',
           why: 'Crystal: built-in oscillator at the frequency in its value when connected across a logic gate; not simulated next to an MCU (it counts its clock internally)' },
@@ -1532,6 +1740,16 @@ fn run(@builtin(local_invocation_index) lid: u32) {
         }
         return [];
     }
+    // 3 本足のレギュレーター: { vin, out, ref = GND か ADJ の足, v = 出力（ref から測った電圧）, drop = 落ち }。足は名前で、無ければ TO-92 / TO-220 の並びで
+    function regOf(fp) {
+        const val = String(fp.value ?? '').toUpperCase().replace(/\s+/g, ''), pin = (re) => fp.pads.find(p => re.test(String(p.func ?? '')) && p.net), num = (n) => fp.pads.find(p => p.num === n);
+        const adj = /317|ADJ|1117[A-Z]*$/.test(val) && !/\d\.\d|-?(33|50|18)$/.test(val), s78 = /78[A-Z]?\D?(\d\d)/.exec(val), ldo = !/78|317/.test(val);
+        const m = /[-_](\d+(?:\.\d+)?)|(\d+\.\d+)|(\d)V(\d)?/.exec(val);
+        const raw = s78 ? +s78[1] : m ? parseFloat(m[1] ?? m[2] ?? `${m[3]}.${m[4] ?? 0}`) : NaN, v = adj ? 1.25 : raw >= 10 && ldo && /33|50|18|25/.test(String(raw)) ? raw / 10 : raw;
+        const small = /TO-92/i.test(fp.lib), order = small ? { out: '1', ref: '2', vin: '3' } : { vin: '1', ref: '2', out: '3' };
+        const vin = pin(/^(VIN|VI|IN)$/i) ?? num(order.vin), out = pin(/^(VOUT|VO|OUT)$/i) ?? num(order.out), ref = pin(/^(GND|VSS|ADJ|ADJ\/GND|GND\/ADJ)$/i) ?? num(order.ref);
+        return v > 0 && vin?.net && out?.net && ref?.net ? { vin, out, ref, v, drop: ldo ? 0.3 : 1.7 } : null;
+    }
     // 計算のときの置き換え（決まりの sim）。戻り値 = 計算に載せる部品の配列（空 = 載せない）。ネットの名前をそろえたあとに呼ぶ（supply = 基板の電源のネット）
     // pcb = 基板（'xtal' が、水晶の相手のゲートを探すのに使う）
     function simReplace(fp, r, supply = '/VDD', pcb = null) {
@@ -1543,6 +1761,8 @@ fn run(@builtin(local_invocation_index) lid: u32) {
         if (r.sim === 'cap') return [{ ...fp, lib: 'CircuitSim:C_subst' }];
         if (r.sim === 'pullup') { const vcc = byName(r.vcc); return r.pins.flatMap((n, i) => res(`${fp.ref}~${n}`, r.r, byName(n), vcc)); }
         if (r.sim === 'reg') {
+            // 個別部品の基板（supply = null）: 入力の足から電流を取り、入力が足りなければ出力も下がる
+            if (!supply) { const reg = regOf(fp); return reg ? [{ ...fp, reg }] : []; }
             const m = /(\d+(?:\.\d+)?)\s*V?$|-(\d+(?:\.\d+)?)/i.exec(String(fp.value).replace(/_.*$/, ''));
             const volt = m ? parseFloat(m[1] ?? m[2]) : NaN;
             const pin = (re) => fp.pads.find(p => re.test(String(p.func ?? '')));
@@ -1555,7 +1775,7 @@ fn run(@builtin(local_invocation_index) lid: u32) {
         return [fp];
     }
 
-    const api = { TYPE, DEFAULTS, IC_MODELS, IC_KIND, modelOf, PART_SUBSTITUTES, substitute, simReplace, ALIASES_SRC: ALIASES.map(([re, k]) => [re.source, k]), SERIES74_KEYS: Object.keys(SERIES74), aliasNote, OPAMPS, DIODES, diodeOf, parseCap, potParts, Z80_OP, Z80_PROGRAMS, romImage, z80Disasm, lineParams, parseValue, buildCircuit, buildLineCircuit, controlBits, chooseStride,
+    const api = { TYPE, DEFAULTS, IC_MODELS, IC_KIND, modelOf, kindOf, switchUnits, regOf, PART_SUBSTITUTES, substitute, simReplace, ALIASES_SRC: ALIASES.map(([re, k]) => [re.source, k]), SERIES74_KEYS: Object.keys(SERIES74), aliasNote, OPAMPS, DIODES, diodeOf, parseCap, potParts, Z80_OP, Z80_PROGRAMS, romImage, z80Disasm, lineParams, parseValue, buildCircuit, buildLineCircuit, controlBits, chooseStride,
         runCpu, initGpu, runGpu, createGpuLive, compare, WGSL,
         // Web Worker で同じコードを動かすためのソース（file:// では Worker 用のファイルを読めないので Blob にする）
         source: `(${packetSimFactory.toString()})(self);` };
