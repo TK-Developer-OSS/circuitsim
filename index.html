@@ -46,7 +46,7 @@
             // 普通のタブで、前のページの履歴があるときは、ブラウザーが閉じさせてくれない
             setTimeout(() => alert('この窓はブラウザーの決まりで閉じられませんでした。Ctrl + W で閉じてください。'), 500);
         };
-        // 基板について聞くチャット（KiCad のアドオンから開いたときだけ）。基板の読み込みに失敗した画面でも聞けるよう、ここで出す
+        // 基板について聞くチャット。基板の読み込みに失敗した画面でも聞けるよう、ここで出す
         CircuitSimChat.init();
     </script>
     <!-- 回路の操作（左上）: スイッチと出力 -->
@@ -2204,7 +2204,10 @@
         }
         let drawSkip = 0, drawSkipped = 0;       // 続けて間引いたコマの数、間引いたコマの合計
         // 計測用: ?nodraw で 3D の描画を止める（計算の速さが描画にどれだけ引っ張られているかを見る）。描画の呼び出し数は CircuitSimDebug.draw() で読める
-        // チャット（ui/chat.js）が質問に付ける、今の画面の状態
+        // チャット（ui/chat.js）が質問に付ける、基板の一覧（基板が同じ間は、中身も同じにする。サーバーは中身で基板を見分ける）と、今の画面の状態
+        window.CircuitSimBrief = () => ({ title: BOARD.title ?? '', sub: BOARD.sub ?? '', note: BOARD.note ?? '', outputs: BOARD.outputs ?? [], knobs: BOARD.potLabels ?? {}, instruments: BOARD.instruments ?? [], tracks: pcb.tracks.filter(t => !t.wire).length,
+            parts: pcb.footprints.map((f) => ({ ref: f.ref, value: f.valueOrig ?? f.value, ...(f.valueOrig ? { simulatedAs: f.value } : {}), lib: f.lib,
+                ...(BOARD.fromFile && CircuitSimBoards.kindOf(f) === 'unsupported' ? { notInSimulation: true } : {}), pads: Object.fromEntries(f.pads.map((p) => [p.num, netLabel(p.net)])) })) });
         window.CircuitSimState = () => {
             const out = latest, nets = {}, r2 = (x) => Math.round(x * 100) / 100;
             circuit.nodes.forEach((n, i) => {

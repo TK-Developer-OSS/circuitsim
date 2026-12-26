@@ -176,13 +176,17 @@ def fingerprint(info):
     return hashlib.sha256(json.dumps(key, ensure_ascii=False).encode('utf-8')).hexdigest()
 
 
-def work_dir(pcb_path):
+def home_dir():
     base = os.environ.get('CIRCUITSIM_HOME')
     if not base:
         base = Path(os.environ['LOCALAPPDATA']) / 'CircuitSim' if os.name == 'nt' and os.environ.get('LOCALAPPDATA') else Path.home() / '.cache' / 'circuitsim'
+    return Path(base)
+
+
+def work_dir(pcb_path):
     where = hashlib.sha256(str(Path(pcb_path).resolve()).encode('utf-8')).hexdigest()[:10]
     stem = re.sub(r'[^\w.-]+', '_', Path(pcb_path).stem)[:40]
-    return Path(base) / 'projects' / f'{stem}-{where}'
+    return home_dir() / 'projects' / f'{stem}-{where}'
 
 
 # ---------------------------------------------------------------- 組み込みの表で決まらない部品
@@ -571,7 +575,7 @@ def start_chat(wd, info, settings):
     if not py:
         return None
     catalog = load_catalog()
-    return chat.start(py, wd, chat.brief(info, settings, builtin_map(info, catalog), unknown_parts(info, catalog)), child_env())
+    return chat.start(py, wd, chat.brief(info, settings, builtin_map(info, catalog), unknown_parts(info, catalog)), child_env(), find_page().parent)
 
 
 def builtin_map(info, catalog):

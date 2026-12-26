@@ -4,3 +4,4 @@ __pycache__/
 .chrome-profile/
 kicad/**/.history/
 work/
+chat-conn.local.js
