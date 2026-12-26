@@ -16,7 +16,7 @@ There is nothing to build, and no web server. Development and testing are done o
 2. On Windows, double-click `start.bat`. It opens CircuitSim in its own window. On other systems, open `index.html` in Chrome. To use the chat there, first run `python3 kicad_addon/plugins/chat.py --shared .` in the folder (untested).
 3. Open the **ファイル ▾** (File) menu in the top-left panel and pick a board under **サンプル** (Samples).
 
-The first time you open a board, its GPU shaders have to be built. For the CPU boards this takes about 5–20 seconds. The browser caches the result, so the next time is fast.
+The first time you open a board, its GPU shaders have to be built. For the CPU boards this takes about 5–20 seconds. **準備中** (preparing) is shown while you wait. The browser caches the result, so the next time is fast.
 
 Good ones to begin with:
 

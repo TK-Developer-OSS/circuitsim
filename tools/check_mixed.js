@@ -12,7 +12,7 @@
     const btn = (l) => [...document.querySelectorAll('#switches button')].find(b => b.textContent.startsWith(l));
     const press = async (l, ms = 150) => { const b = btn(l); b.onpointerdown(new PointerEvent('pointerdown', { pointerId: 1 })); await sleep(ms); b.onpointerup(new PointerEvent('pointerup', { pointerId: 1 })); await sleep(ms); };
     ok('エラーなし', !out.error);
-    ok('DK 法の版で動く', eng?.NE !== undefined && eng?.dt >= 1000);
+    ok('個別部品の版で動く', eng?.NE !== undefined && eng?.dt >= 1000);
     if (name === 'astable') {
         const log = await watch(4), flips = log.filter((x, i) => i && (x.D1 > 1) !== (log[i - 1].D1 > 1)).length;
         out.flips = flips;

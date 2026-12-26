@@ -27,7 +27,7 @@
     //   8 オペアンプの入力段（a = 中の接点、b = V−、g = +入力、d = −入力。p0 = 出力抵抗 Ro [kΩ]、p1 = gm [mA/V]、p2 = 頭打ちの電流 [mA]）
     //   9 オペアンプの出力段（a = 出力、b = V+、g = 中の接点、d = V−。p0 = 出力抵抗 [kΩ]、p1 = V+ からの電圧の落ち、p2 = V− からの電圧の落ち）
     //   10 バイポーラトランジスタのコレクタ → エミッタの電流（g = ベース。p0 = 飽和電流、p1 = kT/q、p2 = +1 NPN / −1 PNP）、11 P チャネル MOSFET（p0 = しきい値の大きさ、p1 = 導通係数）
-    //   12 IC の中身が開け閉めする接点（リレー、アナログスイッチ。p0 = 抵抗、p1 = IC の番号、p2 = ビット）。DK 法の版だけが扱う
+    //   12 IC の中身が開け閉めする接点（リレー、アナログスイッチ。p0 = 抵抗、p1 = IC の番号、p2 = ビット）。sim/dk.js だけが扱う
     const TYPE = { RESISTOR: 0, NMOS: 1, SWITCH: 2, LINE: 3, DIODE: 4, PIN: 5, CAP: 6, VSRC: 7, OPGM: 8, OPOUT: 9, BJT: 10, PMOS: 11, CONTACT: 12 };
     const hasGate = (t) => t === TYPE.NMOS || t === TYPE.OPGM || t === TYPE.OPOUT || t === TYPE.BJT || t === TYPE.PMOS;       // g をつながった接点として扱う種類
     const hasD = (t) => t === TYPE.OPGM || t === TYPE.OPOUT;                            // 4 本目の端子 d を持つ種類
@@ -2110,9 +2110,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!global.navigator?.gpu) throw new Error('このブラウザは WebGPU に対応していません');
         const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
         if (!adapter) throw new Error('WebGPU のアダプターを取得できません');
-        // subgroups: DK 法の版（sim/dk.js）がポートの行列の消去に使う（無ければ使わない）
         const device = await adapter.requestDevice({
-            requiredFeatures: adapter.features.has('subgroups') ? ['subgroups'] : [],
             requiredLimits: { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
                 maxBufferSize: adapter.limits.maxBufferSize,
                 // まとめ版（opt.fused）は 1 つのシェーダーに 11 本のストレージバッファーと、最大 1024 スレッドのワークグループを使う
@@ -2137,7 +2135,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         const dt = opt.dt, WG = opt.wg ?? 64, K = opt.K ?? 8, batchCap = opt.batchCap ?? 1024;
         const maxIt = opt.maxIt ?? 30, stepTol = opt.stepTol ?? 1e-5, maxStep = opt.maxStep ?? 0.5;
         const probes = opt.probes ?? [];
-        if (f.partType.some(t => t === TYPE.CONTACT) || f.xfer?.some(Boolean) || f.ic?.ext?.some(e => e.kind > 15)) throw new Error('この回路は大きすぎるか、計算の版が対応していません（555、コンパレーター、リレー、フォトカプラ、アナログスイッチは、DK 法の版だけが扱います）');
+        if (f.partType.some(t => t === TYPE.CONTACT) || f.xfer?.some(Boolean) || f.ic?.ext?.some(e => e.kind > 15)) throw new Error('この回路は、計算の版が対応していません（555、コンパレーター、リレー、フォトカプラ、アナログスイッチは、sim/dk.js だけが扱います）');
         const only = opt.only;      // 計測用: 'lines' / 'clusters' だけを回す（結果は正しくない）
         const { N, EL, EP } = f;
         const { cl, NC, withParts, maxNodes } = buildClusters(f, K);

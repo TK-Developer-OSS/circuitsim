@@ -1,23 +1,13 @@
 // Author: TK-Developer-OSS <tk.oss.developer@gmail.com>
-// DK 法（ニュートン法を非線形の素子のポートだけにかける版）の集中定数のエンジン。アナログの基板（オペアンプ、ダイオード、コンデンサ、電源）用。
-//   const e = await SimEngine.createDK(device, SimEngine.flatten(circuit), { dt, batchCap, probes, maxIt, stepTol, maxStep, initV });
-// 画面からの使い方は SimEngine.create と同じ（runBatch、voltage、setPart、settle、destroy）。
+// 集中定数のエンジン。アナログの基板と、個別部品（トランジスタ、555、リレー、4000 / 74 のロジック）の基板用。
+//   const e = await SimEngine.createDK(device, SimEngine.flatten(circuit), { dt, batchCap, probes, stepTol, maxStep, initV });
+// 画面からの使い方は SimEngine.create と同じ（runBatch、voltage、setPart、settle、destroy）。名前の DK は、2026-12-26 まで使っていた解き方（DK 法）の名残り。
 //
-// 考え方（音の回路のシミュレーターでよく使う「DK 法」= 離散化した K 法）:
-//   後退オイラーで離散化した接点の式を、線形な部分と非線形な部分に分ける。
-//     A·v + P·i(p) = H·x          v = 接点の電圧（GND など一定の接点も含める。その行は v_f = x_f）
-//     p = Q·v                      p = 非線形の素子のポートの電圧（ダイオードの両端、オペアンプの入力の差など）
-//   A（抵抗、コンデンサの C/dt、電源の内部抵抗、接点の浮遊容量、オペアンプの線形の部分）は、刻みとつまみが決まれば一定。
-//   x = （前の刻みの電圧、電源の起電力）。P = 非線形の素子の電流が出入りする接点。
-//   前もって M = A⁻¹·H、Z = A⁻¹·P、K = Q·Z を求めておくと、1 刻みは
-//     1. 線形の予測  v_lin = M·x、p_lin = Q·v_lin（行列とベクトルの積。全スレッドで分ける）
-//     2. ポートだけのニュートン法  p − p_lin + K·i(p) = 0（ヤコビアン = 1 + K·∂i/∂p、大きさ = ポートの数）
-//     3. 接点の電圧  v = v_lin − Z·i(p)
-//   つまみ（可変抵抗）や電源の内部抵抗を変えたときだけ、A を組み立て直して解き直す（前計算のシェーダー）。
-//   集中定数の版（create）は毎刻み、毎反復に接点の数の大きさの行列を組み立てて消去していた（オーバードライブの基板で 1 刻み 81 µs）。
+// 考え方: 後退オイラーで離散化した接点の式を、ニュートン法で解く。1 反復ごとに、つながっている所だけの表（疎行列）を、前もって決めた順番で消去する（下の「疎行列の版」）。
+//   どの大きさの回路も同じ 1 本の方法で解き、手間は規模にほぼ比例する。速さ（RTX 3060 Ti、1 刻み）: 点滅回路 1 組 9 µs、32 組（接点 194）約 25 µs。
+//   前の DK 法は、小さい回路は速かったが、非線形の素子が 31 個を超えると 15 倍遅くなり、接点 45 前後で 32 KB の共有メモリに入らず開けなかった。
 //
 // 使える素子: 抵抗、ダイオード、コンデンサ、電圧源、オペアンプ、トランジスタ、MOSFET、スイッチ、接点（リレー、アナログスイッチ）、IC の端子。配線素子のある回路は止まる。
-// 大きさの上限: 行列と表が 1 つのワークグループの共有メモリに載ること（RTX 3060 Ti で 32 KB。接点なら 45 前後）。載らなければ理由つきで止まる。
 //
 // トランジスタ: エバース・モルの輸送の形。非線形の素子はダイオード 2 本（ベース → エミッタ、ベース → コレクタ）だけで、コレクタ → エミッタの電流は
 //   「ダイオードの電流 × 倍率」。だから P の列に、ダイオード自身の +1 / −1 に加えて、コレクタとエミッタに ±倍率 を入れれば済む（ポートは増えない）。フォトカプラも同じ形。
@@ -30,7 +20,6 @@
     'use strict';
     const SE = global.SimEngine;
     const T = SE.TYPE;
-    const WG = 32;
     const CHUNK = 1024;            // 1 回のディスパッチの刻み数の上限（長いディスパッチは GPU のドライバーに止められる）
     const NONE = 0xffffffff;
     const lit = (x) => { const s = String(Math.fround(x)); return /[.eE]/.test(s) ? s : s + '.0'; };
@@ -162,7 +151,7 @@
     }
 
     // WGSL の共通部分: 定数、バッファ、素子の式
-    const head = (P, matRW) => /* wgsl */ `
+    const head = (P, WG) => /* wgsl */ `
 const N = ${P.N}u;
 const EP = ${P.EP}u;
 const NE = ${P.NE}u;
@@ -178,9 +167,7 @@ const NONE = 0xffffffffu;
 @group(0) @binding(4) var<storage, read> nlTab: array<vec4<u32>>;         // 素子 1 個 = 2 個: (部品, ポート 0, ポート 1, -)、(流れ出す接点, 流れ込む接点, 倍率（f32）, 0) か (IC, ビット, 強さ（f32）, 1)
 @group(0) @binding(5) var<storage, read> portTab: array<vec4<u32>>;       // (+ の接点, − の接点, 1 回の修正の上限 [V]（f32 のビット）, 素子 | 何本目 << 16)
 @group(0) @binding(6) var<storage, read> srcTab: array<vec4<u32>>;        // 起電力: (a, b, 1 ÷ 内部抵抗（f32。0 なら a へ流し込む電流）, 部品（IC が決めるものは NONE）)
-@group(0) @binding(7) var<storage, ${matRW ? 'read_write' : 'read'}> mat: array<f32>;           // M（N × NX）、Z（N × NE）、K（MP × NE）
-const OFF_Z = ${P.N * (P.N + P.NS)}u;
-const OFF_K = ${P.N * (P.N + P.NS) + P.N * P.NE}u;
+@group(0) @binding(7) var<storage, read> mat: array<vec4<f32>>;          // 係数（symbolic の cf）
 const ND = ${P.ND}u;                    // 行列の外の線（IC の出力だけで決まる）。nodeInfo の N 番から後ろ
 fn isFixed(n: u32) -> bool { return nodeInfo[n].x <= 0.0; }
 fn smax(a: f32, b: f32) -> vec2<f32> {           // なめらかな max（幅 50 mV）と、a による微分（engine.js と同じ）
@@ -215,377 +202,6 @@ fn opTarget(u1: f32, u2: f32, dHi: f32, dLo: f32) -> vec3<f32> {
     let dvg = m2.y * m1.y;          // ∂目標/∂X（V+ は止めて）
     let dvb = 1.0 - m2.y;           // ∂目標/∂V+
     return vec3<f32>(tg, dvg + dvb, dvb);
-}
-`;
-
-    // 前計算: A と [H | P] を組み立て、ガウス・ジョルダン法で A⁻¹·[H | P] を求めて M、Z、K を書く。ワークグループ 1 個
-    const wgslPre = (P) => head(P, true) + /* wgsl */ `
-struct Pre { dt: f32, capK: f32, a: f32, b: f32 }
-@group(1) @binding(0) var<uniform> PR: Pre;
-const CT = ${2 * P.N + P.NS + P.NE}u;      // 列: A（N）、H（N + NS）、P（NE）
-const CH = N;
-const CP = ${2 * P.N + P.NS}u;
-var<workgroup> W: array<f32, ${P.N * (2 * P.N + P.NS + P.NE)}>;
-var<workgroup> piv: u32;
-fn stampG(a: u32, b: u32, g: f32) {
-    if (!isFixed(a)) { W[a * CT + a] += g; W[a * CT + b] -= g; }
-    if (!isFixed(b)) { W[b * CT + b] += g; W[b * CT + a] -= g; }
-}
-@compute @workgroup_size(${WG})
-fn main(@builtin(local_invocation_index) tid: u32) {
-    for (var i = tid; i < N * CT; i += WG) { W[i] = 0.0; }
-    workgroupBarrier();
-    if (tid == 0u) {
-        for (var n = 0u; n < N; n++) {
-            if (isFixed(n)) { W[n * CT + n] = 1.0; W[n * CT + CH + n] = 1.0; }
-            else { let c = nodeInfo[n].x / PR.dt; W[n * CT + n] += c; W[n * CT + CH + n] += c; }
-        }
-        for (var p = 0u; p < EP; p++) {
-            let h = partH[p];
-            let q = partP[p];
-            let a = h.y;
-            let b = h.z;
-            if (h.x == ${T.RESISTOR}u || (h.x == ${T.SWITCH}u && partX[p].z == 1u)) { stampG(a, b, 1.0 / q.x); }
-            else if (h.x == ${T.CAP}u) {
-                let g = q.x / (PR.dt * PR.capK);
-                stampG(a, b, g);
-                if (!isFixed(a)) { W[a * CT + CH + a] += g; W[a * CT + CH + b] -= g; }
-                if (!isFixed(b)) { W[b * CT + CH + b] += g; W[b * CT + CH + a] -= g; }
-            } else if (h.x == ${T.OPGM}u) { stampG(a, b, 1.0 / q.x); }
-            else if (h.x == ${T.OPOUT}u) {          // 線形の部分 g·(out − X)、a → b
-                let g = 1.0 / q.x;
-                let x = h.w;
-                if (!isFixed(a)) { W[a * CT + a] += g; W[a * CT + x] -= g; }
-                if (!isFixed(b)) { W[b * CT + a] -= g; W[b * CT + x] += g; }
-            }
-        }
-        for (var s = 0u; s < NS; s++) {
-            let t = srcTab[s];
-            let g = bitcast<f32>(t.z);
-            if (t.y == NONE) { if (!isFixed(t.x)) { W[t.x * CT + CH + N + s] += 1.0; } continue; }
-            stampG(t.x, t.y, g);
-            if (!isFixed(t.x)) { W[t.x * CT + CH + N + s] += g; }
-            if (!isFixed(t.y)) { W[t.y * CT + CH + N + s] -= g; }
-        }
-        for (var e = 0u; e < NE; e++) {
-            let h = partH[nlTab[2u * e].x];
-            // 電流の出入り口: 1 ポートの素子はそのポートの両端（IC の足の相手は GND）、ほかは部品の a → b
-            var a = h.y;
-            var b = h.z;
-            if (h.x == ${T.PIN}u) { let pt = portTab[nlTab[2u * e].y]; a = pt.x; b = pt.y; }
-            if (!isFixed(a)) { W[a * CT + CP + e] += 1.0; }
-            if (!isFixed(b)) { W[b * CT + CP + e] -= 1.0; }
-            let x = nlTab[2u * e + 1u];
-            if (x.x != NONE && x.w == 0u) {
-                if (!isFixed(x.x)) { W[x.x * CT + CP + e] += bitcast<f32>(x.z); }
-                if (!isFixed(x.y)) { W[x.y * CT + CP + e] -= bitcast<f32>(x.z); }
-            }
-        }
-    }
-    workgroupBarrier();
-    // ガウス・ジョルダン法（部分ピボット選択）。処理した列は書き換えず、それより右の列と、ピボットの行以外の行だけ更新する
-    for (var col = 0u; col < N; col++) {
-        if (tid == 0u) {
-            var pv = col;
-            var best = abs(W[col * CT + col]);
-            for (var r = col + 1u; r < N; r++) { let a = abs(W[r * CT + col]); if (a > best) { best = a; pv = r; } }
-            if (pv != col) { for (var j = col; j < CT; j++) { let t = W[col * CT + j]; W[col * CT + j] = W[pv * CT + j]; W[pv * CT + j] = t; } }
-        }
-        workgroupBarrier();
-        let inv = 1.0 / W[col * CT + col];
-        for (var j = col + 1u + tid; j < CT; j += WG) {
-            let cj = W[col * CT + j] * inv;
-            for (var r = 0u; r < N; r++) { if (r != col) { W[r * CT + j] -= W[r * CT + col] * cj; } }
-        }
-        workgroupBarrier();
-    }
-    for (var i = tid; i < N * (NX + NE); i += WG) {
-        let r = i / (NX + NE);
-        let j = i % (NX + NE);
-        let x = W[r * CT + CH + j] / W[r * CT + r];
-        if (j < NX) { mat[r * NX + j] = x; } else { mat[OFF_Z + r * NE + (j - NX)] = x; }
-    }
-    for (var i = tid; i < MP * NE; i += WG) {
-        let r = i / max(NE, 1u);        // NE = 0 でも組み立てられるように（このときループは回らない）
-        let e = i % max(NE, 1u);
-        let pt = portTab[r];
-        mat[OFF_K + i] = W[pt.x * CT + CP + e] / W[pt.x * CT + pt.x] - W[pt.y * CT + CP + e] / W[pt.y * CT + pt.y];
-    }
-}
-`;
-
-    // サブグループ（32 スレッド、NVIDIA のワープ）で、ポートのヤコビアンをレジスターに持ったまま消去する（opt.sg、ポート 31 本まで）。
-    // スレッド j が第 j 列（j = MP は残差の列）を c0〜c{MP−1} に持ち、消去の各段でピボットの列の値を subgroupShuffle で配る。
-    // 待ち合わせも共有メモリも使わない。各ポートはちょうど 1 つの素子に属するので、列 j は δ + K[・][素子]·∂i/∂p_j だけ。
-    // ピボットは選ばない（答えが壊れたら、共有メモリの版でピボットを選んで解き直す）。コードはポートの数だけ展開する（レジスターに載せるため）
-    const sgSolve = (P) => {
-        const M = P.MP, L = [];
-        L.push(`for (var r = tid; r < MP; r += WG) { var g = sP[r] - sPL[r]; for (var e = 0u; e < NE; e++) { g += sK[r * NE + e] * sI[e]; } sG[r] = g; }`);
-        L.push('workgroupBarrier();');
-        L.push(`let pw = portTab[min(tid, MP - 1u)].w;`);
-        L.push(`let ce = pw & 0xffffu;`);
-        L.push(`let dj = select(0.0, select(sD0[ce], sD1[ce], (pw >> 16u) == 1u), tid < MP);`);
-        for (let r = 0; r < M; r++) L.push(`var c${r} = select(select(0.0, sK[${r}u * NE + ce] * dj + select(0.0, 1.0, tid == ${r}u), tid < MP), sG[${r}u], tid == MP);`);
-        for (let col = 0; col < M; col++) {
-            L.push(`{ let cj = c${col} / subgroupShuffle(c${col}, ${col}u);`);
-            for (let r = 0; r < M; r++) if (r !== col) L.push(`  c${r} -= subgroupShuffle(c${r}, ${col}u) * cj;`);
-            L.push('}');
-        }
-        for (let r = 0; r < M; r++) L.push(`let d${r} = subgroupShuffle(c${r}, ${r}u);`);
-        L.push('if (tid == MP) {');
-        L.push('    var bad = 0u;');
-        for (let r = 0; r < M; r++) L.push(`    { let x = c${r} / d${r}; sX[${r}] = x; if (!(abs(x) < 1e30)) { bad = 1u; } }`);
-        L.push('    wBadU = bad;');
-        L.push(`    wNeg = (${Array.from({ length: M }, (_, r) => `u32(d${r} < 0.0)`).join(' + ')}) & 1u;`);
-        L.push('}');
-        return L.join('\n            ');
-    };
-    // 刻み: ワークグループ 1 個の中で、RUN.n 刻み回す
-    const wgslTick = (P, o) => (o.sg ? 'enable subgroups;\n' : '') + head(P, false) + /* wgsl */ `
-struct Run { n: u32, tick0: u32, t0: u32, ampOn: u32, capK: f32, dt: f32, a: f32, b: f32 }
-@group(1) @binding(0) var<uniform> RUN: Run;
-@group(1) @binding(1) var<storage, read> scales: array<f32>;
-@group(1) @binding(2) var<storage, read_write> q: array<f32>;
-@group(1) @binding(3) var<storage, read_write> acc: array<f32>;     // [0, EP): 部品の電荷の合計、EP: 反復の最大、EP + 1 から: プローブ（番号 × batchCap + 刻み）
-const BC = ${o.batchCap}u;
-const MAXIT = ${o.maxIt}u;
-const TOL: f32 = ${lit(o.stepTol)};
-var<workgroup> sM: array<f32, ${Math.max(1, P.N * (P.N + P.NS))}>;
-var<workgroup> sZ: array<f32, ${Math.max(1, P.N * P.NE)}>;
-var<workgroup> sK: array<f32, ${Math.max(1, P.MP * P.NE)}>;
-var<workgroup> sV: array<f32, ${P.N}>;        // 刻みの始めの電圧（= x の前半）
-var<workgroup> sE: array<f32, ${Math.max(1, P.NS + P.ND)}>;
-var<workgroup> sSw: array<vec2<f32>, ${Math.max(1, P.NE)}>;     // IC の足と接点の素子: (強さ, 相手の電圧)
-${P.NI ? icWgsl(P, o) : ''}
-var<workgroup> sVL: array<f32, ${P.N}>;
-var<workgroup> sVN: array<f32, ${P.N}>;
-var<workgroup> sP: array<f32, ${Math.max(1, P.MP)}>;
-var<workgroup> sPL: array<f32, ${Math.max(1, P.MP)}>;
-var<workgroup> sPo: array<f32, ${Math.max(1, P.MP)}>;      // 前の刻みの始めのポートの電圧
-var<workgroup> sI: array<f32, ${Math.max(1, P.NE)}>;
-var<workgroup> sD0: array<f32, ${Math.max(1, P.NE)}>;
-var<workgroup> sD1: array<f32, ${Math.max(1, P.NE)}>;
-const JW = ${P.MP + 1}u;                       // ヤコビアンの行の幅（最後の列 = 残差）
-var<workgroup> sJ: array<f32, ${Math.max(1, P.MP * (P.MP + 1))}>;
-var<workgroup> sAcc: array<f32, ${Math.max(1, P.EP)}>;
-var<workgroup> wStep: atomic<u32>;
-var<workgroup> wBad: atomic<u32>;
-var<workgroup> wBadU: u32;
-var<workgroup> sX: array<f32, ${Math.max(1, P.MP)}>;
-var<workgroup> sG: array<f32, ${Math.max(1, P.MP)}>;
-var<workgroup> wNeg: u32;                      // ヤコビアンの行列式が負か
-var<workgroup> wDone: u32;
-var<workgroup> wIt: u32;
-
-// 非線形の素子 e の電流と、ポートの電圧による微分（ポート 0、ポート 1）を sI、sD0、sD1 に書く
-fn evalNl(e: u32) {
-    let t = nlTab[2u * e];
-    let h = partH[t.x];
-    let q = partP[t.x];
-    let u = sP[t.y];
-    if (h.x == ${T.DIODE}u) { let c = diode(u, q.x, q.y); sI[e] = c.x; sD0[e] = c.y; sD1[e] = 0.0; }
-    else if (h.x == ${T.OPGM}u) {
-        let th = tanh(clamp(q.y * u / q.z, -15.0, 15.0));
-        sI[e] = -q.z * th; sD0[e] = -q.y * (1.0 - th * th); sD1[e] = 0.0;
-    }
-    else if (h.x == ${T.NMOS}u || h.x == ${T.PMOS}u) {      // PMOS は (S − G, D − G) のポートで、S → D の向き。a = D なので符号を返す
-        let s = select(1.0, -1.0, h.x == ${T.PMOS}u);
-        let f = hmos(u, q.x, q.y);
-        let r = hmos(sP[t.z], q.x, q.y);
-        sI[e] = s * (f.x - r.x); sD0[e] = s * f.y; sD1[e] = -s * r.y;
-    }
-    else if (h.x == ${T.PIN}u || h.x == ${T.CONTACT}u) { let w = sSw[e]; sI[e] = w.x * (u - w.y); sD0[e] = w.x; sD1[e] = 0.0; }
-    else {
-        let g = 1.0 / q.x;
-        let tg = opTarget(u, sP[t.z], q.y, q.z);
-        sI[e] = g * (u - tg.x); sD0[e] = g * (1.0 - tg.y); sD1[e] = -g * tg.z;
-    }
-}
-fn eSrc(s: u32, tick: u32) -> f32 {
-    let q = partP[srcTab[s].w];
-    let w = q.w * RUN.dt * 1e-9;           // 1 刻みに進む周期の数
-    let ph = fract(fract(f32(tick >> 12u) * (w * 4096.0)) + f32(tick & 4095u) * w);
-    return q.y + select(0.0, q.z * sin(6.2831853 * ph), RUN.ampOn != 0u);
-}
-// 部品 p の a → b の電流（確定した電圧で。部品の電荷の合計に使う）
-fn current(p: u32) -> f32 {
-    let h = partH[p];
-    let q = partP[p];
-    if (h.y == NONE || h.z == NONE) { return 0.0; }
-    let va = sVN[h.y];
-    let vb = sVN[h.z];
-    if (h.x == ${T.SWITCH}u) { return select(0.0, (va - vb) / q.x, partX[p].z == 1u); }
-    if (h.x == ${T.CONTACT}u) { return sSw[partX[p].w].x * (va - vb); }
-    if (h.x == ${T.PIN}u) {
-        if (partX[p].w != NONE) { let w = sSw[partX[p].w]; return w.x * (va - w.y); }
-        if (partX[p].y != NONE) { return (va - sE[partX[p].y]) * bitcast<f32>(srcTab[partX[p].y].z); }
-        return 0.0;
-    }
-    if (h.x == ${T.BJT}u) { let g = sVN[h.w]; return q.z * (diode(q.z * (g - vb), q.x, q.y).x - diode(q.z * (g - va), q.x, q.y).x); }
-    if (h.x == ${T.NMOS}u) { let g = sVN[h.w]; return hmos(g - vb, q.x, q.y).x - hmos(g - va, q.x, q.y).x; }
-    if (h.x == ${T.PMOS}u) { let g = sVN[h.w]; return hmos(va - g, q.x, q.y).x - hmos(vb - g, q.x, q.y).x; }
-    if (h.x == ${T.RESISTOR}u) { return (va - vb) / q.x; }
-    if (h.x == ${T.DIODE}u) { return diode(va - vb, q.x, q.y).x; }
-    if (h.x == ${T.CAP}u) { return q.x / (RUN.dt * RUN.capK) * ((va - vb) - (sV[h.y] - sV[h.z])); }
-    if (h.x == ${T.VSRC}u) { return (va - vb - sE[partX[p].y]) / q.x; }
-    let vg = sVN[h.w];
-    let vd = sVN[partX[p].x];
-    if (h.x == ${T.OPGM}u) { return (va - vb) / q.x - q.z * tanh(clamp(q.y * (vg - vd) / q.z, -15.0, 15.0)); }
-    let tg = opTarget(vg - vd, vb - vg, q.y, q.z);
-    return (va - (vd + tg.x)) / q.x;
-}
-
-// ヤコビアンと残差を組み立てる（1 スレッド = 1 行）
-fn assemble(tid: u32) {
-    for (var r = tid; r < MP; r += WG) {
-        var g = sP[r] - sPL[r];
-        for (var j = 0u; j < MP; j++) { sJ[r * JW + j] = 0.0; }
-        sJ[r * JW + r] = 1.0;
-        for (var e = 0u; e < NE; e++) {
-            let k = sK[r * NE + e];
-            g += k * sI[e];
-            let te = nlTab[2u * e];
-            sJ[r * JW + te.y] += k * sD0[e];
-            if (te.z != NONE) { sJ[r * JW + te.z] += k * sD1[e]; }
-        }
-        sJ[r * JW + MP] = g;
-    }
-}
-// ガウス・ジョルダン法。処理した列は書き換えず、それより右の列と、ピボットの行以外の行だけ更新する。pivot はワークグループで同じ値
-fn solveJ(tid: u32, pivot: bool) {
-    var neg = false;
-    for (var col = 0u; col < MP; col++) {
-        if (pivot) {
-            if (tid == 0u) {
-                var pv = col;
-                var best = abs(sJ[col * JW + col]);
-                for (var r = col + 1u; r < MP; r++) { let a = abs(sJ[r * JW + col]); if (a > best) { best = a; pv = r; } }
-                if (pv != col) { neg = !neg; for (var j = col; j <= MP; j++) { let tt = sJ[col * JW + j]; sJ[col * JW + j] = sJ[pv * JW + j]; sJ[pv * JW + j] = tt; } }
-            }
-            workgroupBarrier();
-        }
-        let inv = 1.0 / sJ[col * JW + col];
-        neg = neg != (inv < 0.0);
-        for (var j = col + 1u + tid; j <= MP; j += WG) {
-            let cj = sJ[col * JW + j] * inv;
-            for (var r = 0u; r < MP; r++) { if (r != col) { sJ[r * JW + j] -= sJ[r * JW + col] * cj; } }
-        }
-        workgroupBarrier();
-    }
-    if (tid == 0u) { wNeg = u32(neg); }
-}
-
-@compute @workgroup_size(${WG})
-fn main(@builtin(local_invocation_index) tid: u32) {
-    for (var i = tid; i < N * NX; i += WG) { sM[i] = mat[i]; }
-    for (var i = tid; i < N * NE; i += WG) { sZ[i] = mat[OFF_Z + i]; }
-    for (var i = tid; i < MP * NE; i += WG) { sK[i] = mat[OFF_K + i]; }
-    for (var i = tid; i < N; i += WG) { let c = nodeInfo[i]; sV[i] = select(0.0, q[u32(c.w)] / c.x, c.x > 0.0); }
-    ${P.NI ? 'for (var s = tid; s < NS + ND; s += WG) { sE[s] = bitcast<f32>(icState[OFF_E + s]); }' : ''}
-    for (var p = tid; p < EP; p += WG) { sAcc[p] = select(acc[p], 0.0, RUN.t0 == 0u); }
-    if (tid == 0u) { wIt = select(u32(acc[EP]), 0u, RUN.t0 == 0u); }
-    workgroupBarrier();
-    let n = RUN.n;
-    for (var t = 0u; t < n; t++) {
-        let tick = RUN.tick0 + t;
-        let scale = scales[t];
-        for (var i = tid; i < N; i += WG) { if (isFixed(i)) { sV[i] = nodeInfo[i].y * scale; } }
-        for (var s = tid; s < NS; s += WG) { if (srcTab[s].w != NONE) { sE[s] = eSrc(s, tick); } }
-        ${P.NI ? `for (var s = tid; s < NS + ND; s += WG) { sEp[s] = sE[s]; }
-        workgroupBarrier();
-        for (var i = tid; i < NI; i += WG) { icStep(i, t); }
-        workgroupBarrier();
-        for (var e = tid; e < NE; e += WG) { let x = nlTab[2u * e + 1u]; if (x.w == 1u) { sSw[e] = vec2<f32>(select(0.0, bitcast<f32>(x.z), ((sIcOut[x.x] >> x.y) & 1u) == 1u), 0.0); } }` : ''}
-        workgroupBarrier();
-        // 1. 線形の予測
-        for (var i = tid; i < N; i += WG) {
-            var a = 0.0;
-            for (var j = 0u; j < N; j++) { a += sM[i * NX + j] * sV[j]; }
-            for (var s = 0u; s < NS; s++) { a += sM[i * NX + N + s] * sE[s]; }
-            sVL[i] = a;
-        }
-        workgroupBarrier();
-        // 反復の始めの値: 前の 2 刻みのポートの電圧から直線で延ばす（${o.predict ? 'する' : 'しない'}）
-        for (var r = tid; r < MP; r += WG) {
-            let pt = portTab[r];
-            sPL[r] = sVL[pt.x] - sVL[pt.y];
-            let cur = sV[pt.x] - sV[pt.y];
-            if (t == 0u) { sPo[r] = cur; }
-            sP[r] = ${o.predict ? 'cur + clamp(cur - sPo[r], -bitcast<f32>(pt.z), bitcast<f32>(pt.z))' : 'cur'};
-            sPo[r] = cur;
-        }
-        workgroupBarrier();
-        // 2. ポートのニュートン法
-        var it = 0u;
-        loop {
-            if (it >= MAXIT) { break; }
-            for (var e = tid; e < NE; e += WG) { evalNl(e); }
-            if (tid == 0u) { atomicStore(&wStep, 0u); atomicStore(&wBad, 0u); }
-            workgroupBarrier();
-            // ふだんはピボットを選ばずに解く（ヤコビアン = 1 + K·∂i/∂p。オーバードライブの基板で結果は同じ、1 刻み 25 → 17 µs）。
-            // 答えが壊れたら（NaN、無限大）、この反復だけピボットを選んで解き直す
-            ${o.sg ? sgSolve(P) : `assemble(tid);
-            workgroupBarrier();
-            solveJ(tid, ${o.pivot ? 'true' : 'false'});
-            for (var r = tid; r < MP; r += WG) { let x = sJ[r * JW + MP] / sJ[r * JW + r]; sX[r] = x; if (!(abs(x) < 1e30)) { atomicMax(&wBad, 1u); } }
-            workgroupBarrier();
-            if (tid == 0u) { wBadU = atomicLoad(&wBad); }`}
-            if (workgroupUniformLoad(&wBadU) != 0u) {
-                assemble(tid);
-                workgroupBarrier();
-                solveJ(tid, true);
-                workgroupBarrier();
-                for (var r = tid; r < MP; r += WG) { sX[r] = sJ[r * JW + MP] / sJ[r * JW + r]; }
-                workgroupBarrier();
-            }
-            // なかなか収束しないとき: 行列式が負 = 正帰還が勝っている所（スイッチが切り替わる途中）。ニュートン法はそこで逆へ進んで行き来するので、向きを返して、実物が倒れる向きへ進む
-            let turn = it >= 16u && wNeg == 1u;
-            for (var r = tid; r < MP; r += WG) {
-                if (turn) { sX[r] = -sX[r]; }
-                let lim = bitcast<f32>(portTab[r].z);
-                var x = clamp(sX[r], -lim, lim);
-                let u = sP[r];
-                let d = nlTab[2u * (portTab[r].w & 0xffffu)].x;
-                if (partH[d].x == ${T.DIODE}u) { x = u - junction(u, u - sX[r], partP[d].x, partP[d].y); }
-                sP[r] -= x;
-                sX[r] = x;
-                atomicMax(&wStep, bitcast<u32>(abs(x)));
-            }
-            workgroupBarrier();
-            it++;
-            if (tid == 0u) { wDone = select(0u, 1u, bitcast<f32>(atomicLoad(&wStep)) < TOL); }
-            if (workgroupUniformLoad(&wDone) != 0u) { break; }
-        }
-        // 3. 接点の電圧。素子の電流は、最後の反復の始めの値に、最後の修正の分を微分で足す（強い MOSFET は 0.1 mV の差でも電流が大きく変わる）
-        for (var e = tid; e < NE; e += WG) {
-            let te = nlTab[2u * e];
-            var i1 = sI[e] - sD0[e] * sX[te.y];
-            if (te.z != NONE) { i1 -= sD1[e] * sX[te.z]; }
-            sI[e] = i1;
-        }
-        if (tid == 0u) { atomicStore(&wBad, 0u); }
-        workgroupBarrier();
-        ${o.reeval ? 'for (var e = tid; e < NE; e += WG) { evalNl(e); } workgroupBarrier();' : ''}
-        for (var i = tid; i < N; i += WG) {
-            var v = sVL[i];
-            for (var e = 0u; e < NE; e++) { v -= sZ[i * NE + e] * sI[e]; }
-            sVN[i] = v;
-            if (!(abs(v) < 1e3)) { atomicMax(&wBad, 1u); }      // 収束しないまま壊れた刻みは捨てて、前の電圧を保つ
-            let slot = u32(nodeInfo[i].z);
-            if (slot > 0u) { acc[EP + 1u + (slot - 1u) * BC + RUN.t0 + t] = v; }
-        }
-        ${P.NI ? 'for (var j = tid; j < ND; j += WG) { let slot = u32(nodeInfo[N + j].z); if (slot > 0u) { acc[EP + 1u + (slot - 1u) * BC + RUN.t0 + t] = sE[NS + j]; } }' : ''}
-        workgroupBarrier();
-        for (var p = tid; p < EP; p += WG) { sAcc[p] += select(current(p) * RUN.dt, 0.0, atomicLoad(&wBad) != 0u); }
-        if (tid == 0u) { wIt = max(wIt, it); }
-        workgroupBarrier();
-        for (var i = tid; i < N; i += WG) { sV[i] = select(sVN[i], sV[i], atomicLoad(&wBad) != 0u); }
-        workgroupBarrier();
-    }
-    for (var i = tid; i < N; i += WG) { let c = nodeInfo[i]; if (c.x > 0.0) { q[u32(c.w)] = sV[i] * c.x; } }
-    ${P.NI ? 'for (var j = tid; j < ND; j += WG) { let c = nodeInfo[N + j]; q[u32(c.w)] = sE[NS + j] * c.x; } for (var s = tid; s < NS + ND; s += WG) { icState[OFF_E + s] = bitcast<u32>(sE[s]); }' : ''}
-    for (var p = tid; p < EP; p += WG) { acc[p] = sAcc[p]; }
-    if (tid == 0u) { acc[EP] = f32(wIt); }
 }
 `;
 
@@ -700,18 +316,433 @@ fn icStep(ic: u32, t: u32) {
 }
 `;
 
+    // ==== 疎行列の版 ====
+    // 刻みごとに、接点の電圧 v を未知数にしたニュートン法を回す（素子を今の電圧での直線に置き換えて A·v = b を解き、素子の電圧を動かす。SPICE と同じ形）。
+    // A は、部品でつながった接点の組だけに値がある。その組だけを、前もって決めた順番で消去する。順番は、互いにつながっていない接点を同じ段にまとめて決める
+    // （段の中は並列。長くつながった回路でも段の数は対数で済む）。手間と表の大きさは、回路の規模にほぼ比例する。大きさによる解き方の切り替えは無い。
+    // 対角の値は持たず、「行の和」s（= 一定の接点への通りやすさ + 浮遊容量）から  a_ii = s_i − Σ a_ij  で作る（GTH 法）。
+    //   0.1 mΩ の電源と 1 MΩ の抵抗が同じ行にあっても、引き算で桁が消えない。
+    function symbolic(P, f) {
+        const { N, EP } = P, nm = (n) => P.map[n], fixed = P.order.map((n) => !(f.nodeC[n] > 0)), volt = P.order.map((n) => f.nodeFixed[n]), ZERO = N + P.NS;
+        // ---- 線形の部分: cond(行 n, 重み w, p, m, g) = 接点 n から w·g·(v_p − v_m) が流れ出す。rhs(行, a, b, 係数) = 右辺に 係数·(x_a − x_b)。x = (接点の電圧、起電力、0)
+        function linear(dt, capK, swOn, cond, rhs) {
+            const res = (a, b, g) => { cond(a, 1, a, b, g); cond(b, -1, a, b, g); };
+            for (let i = 0; i < N; i++) if (!fixed[i]) { const c = f.nodeC[P.order[i]] / dt; cond(i, 1, i, -1, c); rhs(i, i, ZERO, c); }
+            for (let p = 0; p < EP; p++) {
+                const t = f.partType[p], a = nm(f.partA[p]), b = nm(f.partB[p]), r = f.partP0[p];
+                if (t === T.RESISTOR || t === T.OPGM) res(a, b, 1 / r);
+                else if (t === T.SWITCH) res(a, b, swOn(p) ? 1 / r : 0);
+                else if (t === T.CAP) { const g = r / (dt * capK); res(a, b, g); rhs(a, a, b, g); rhs(b, a, b, -g); }
+                else if (t === T.OPOUT) { const x = nm(f.partG[p]); cond(a, 1, a, x, 1 / r); cond(b, -1, a, x, 1 / r); }
+            }
+            P.src.forEach(([a, b, g0, p], s) => {
+                if (b === NONE) { rhs(a, N + s, ZERO, 1); return; }
+                const g = p === NONE ? g0 : 1 / f.partP0[p];
+                res(a, b, g); rhs(a, N + s, ZERO, g); rhs(b, N + s, ZERO, -g);
+            });
+        }
+        // ---- 非線形の素子 e: 接点 n から w·i が流れ出す（[n, w] の並び）、ポート [+, −]
+        const outOf = P.nl.map(([p, p0, , x]) => {
+            const t = f.partType[p], one = t === T.PIN, a = one ? P.ports[p0][0] : nm(f.partA[p]), b = one ? P.ports[p0][1] : nm(f.partB[p]);
+            const w = new Map([[a, 1]]), add = (n, v) => w.set(n, (w.get(n) ?? 0) + v);
+            add(b, -1);
+            if (x[0] !== NONE && x[3] === 0) { add(x[0], x[2]); add(x[1], -x[2]); }
+            return [...w].filter(([n, v]) => !fixed[n] && v !== 0);
+        });
+        const portsOf = P.nl.map(([, p0, p1]) => (p1 === NONE ? [p0] : [p0, p1]).map((r) => P.ports[r]));
+        // ---- どの組に値があるか
+        const adj = Array.from({ length: N }, () => new Set()), link = (a, b) => { if (a !== b && a >= 0 && b >= 0 && !fixed[a] && !fixed[b]) { adj[a].add(b); adj[b].add(a); } };
+        linear(1, 1, () => true, (n, w, p, m) => { if (!fixed[n]) { link(n, p); link(n, m); } }, () => {});
+        P.nl.forEach((_, e) => { for (const [n] of outOf[e]) for (const [a, b] of portsOf[e]) { link(n, a); link(n, b); } });
+        // ---- 消去の順番: つながりの少ない接点から、互いにつながっていないものをまとめて選ぶ。wide = 1 回に選ぶ範囲。
+        // 広いほど段が減り、狭いほど手間が減る。何通りか作って、段の数と手間から見積もった時間がいちばん短いものを使う
+        function ordering(wide) {
+            const link = adj.map((x) => new Set(x)), seqOf = new Int32Array(N).fill(-1), seq = [], upper = [], left = new Set();
+            for (let i = 0; i < N; i++) if (!fixed[i]) left.add(i);
+            while (left.size) {
+                const list = [...left].sort((a, b) => link[a].size - link[b].size || a - b), top = Math.max(link[list[0]].size + 1, wide), busy = new Set(), take = [];
+                for (const n of list) { if (link[n].size > top) break; if (busy.has(n)) continue; take.push(n); for (const m of link[n]) busy.add(m); }
+                for (const n of take) {
+                    seqOf[n] = seq.length; seq.push(n); left.delete(n);
+                    const near = [...link[n]]; upper.push(near);
+                    for (const a of near) { link[a].delete(n); for (const b of near) if (a !== b) link[a].add(b); }
+                }
+            }
+            for (let k = 0; k < seq.length; k++) upper[k] = upper[k].map((m) => seqOf[m]).sort((a, b) => a - b);
+            const depth = new Int32Array(seq.length); let ops = 0, deep = 0;
+            upper.forEach((u, k) => { ops += u.length * (u.length + 2); deep = Math.max(deep, depth[k] + 1); for (const j of u) depth[j] = Math.max(depth[j], depth[k] + 1); });
+            return { seqOf, seq, upper, time: 3 * deep + ops / 100 };
+        }
+        const { seqOf, seq, upper } = [0, 3, 4, 5, 6, 8].map(ordering).reduce((a, b) => (b.time < a.time ? b : a));
+        const n = seq.length, lower = Array.from({ length: n }, () => []);
+        for (let k = 0; k < n; k++) for (const j of upper[k]) lower[j].push(k);
+        // ---- 値の置き場所: 行ごとに [下の列 …, 上の列 …, 行の和 s, 右辺 r, 1 / 対角]。先頭の 2 つは定数 1 と −1
+        let nSlot = 2; const at = [], low0 = [], up0 = [];
+        for (let i = 0; i < n; i++) { const m = new Map(); low0[i] = nSlot; for (const k of lower[i]) m.set(k, nSlot++); up0[i] = nSlot; for (const k of upper[i]) m.set(k, nSlot++); at.push(m); nSlot += 3; }
+        const S = (i) => up0[i] + upper[i].length, R = (i) => S(i) + 1, D = (i) => S(i) + 2;
+        // ---- 右辺の線形の項と、非線形の項
+        const rhsAt = Array.from({ length: n }, () => []), rhsList = [], gather = new Map(), put2 = (slot, src, v) => { if (!gather.has(slot)) gather.set(slot, []); gather.get(slot).push([src, v]); };
+        const linRhs = (row, a, b) => { if (fixed[row]) return; const x = { a, b }; rhsAt[seqOf[row]].push(x); rhsList.push(x); };
+        linear(1, 1, () => true, (r, w, p, m) => { for (const q of [p, m]) if (q >= 0 && fixed[q]) linRhs(r, q, ZERO); }, (r, a, b) => linRhs(r, a, b));
+        P.nl.forEach((_, e) => {
+            for (const [nd, w] of outOf[e]) {
+                const i = seqOf[nd], sum = new Map(), add = (key, v) => sum.set(key, (sum.get(key) ?? 0) + v);
+                portsOf[e].forEach(([a, b], q) => { for (const [m, sg] of [[a, 1], [b, -1]]) if (!fixed[m]) { if (m !== nd) add(`${at[i].get(seqOf[m])},${q}`, w * sg); add(`${S(i)},${q}`, w * sg); } });
+                for (const [key, v] of sum) if (v !== 0) { const [slot, q] = key.split(','); put2(+slot, +q * P.NE + e, v); }
+                put2(R(i), 2 * P.NE + e, w);
+            }
+        });
+        // ---- 消去の段取り。値 1 個の更新 = 仕事 1 つ:  値 −= Σ 左 × 上 ÷ 対角。先の値がそろった段で行い、1 段で足す項は FAN 個まで。
+        // 多ければ部分和に分けて、次の段で足す（電源の線のように相手の多い接点でも、段が少し増えるだけで済む）
+        const FAN = 4, phases = [], ready = new Int32Array(n), doneAt = new Map(), at2 = (p) => (phases[p] ??= []);
+        let nOps = 0, nWork = nSlot;
+        function update(target, terms) {                 // terms = [段, 左, 上, 対角]。返すのは、値が決まる段（その段から読める）
+            let last = 0; const pool = terms.slice();
+            while (pool.length) {
+                const p = pool.reduce((m, t) => Math.min(m, t[0]), Infinity), now = []; for (let q = pool.length - 1; q >= 0; q--) if (pool[q][0] === p) now.push(...pool.splice(q, 1));
+                nOps += now.length;
+                at2(p).push({ kind: 0, target, terms: now.splice(0, FAN) });
+                while (now.length) { const part = nWork++; at2(p).push({ kind: 1, target: part, terms: now.splice(0, FAN) }); pool.push([p + 1, part, 1, 0]); }
+                last = p + 1;
+            }
+            doneAt.set(target, last); return last;
+        }
+        for (let i = 0; i < n; i++) {
+            const mine = new Map([...at[i].entries()].map(([j, sl]) => [j, { sl, terms: [] }])), sT = [], rT = [];
+            for (const k of lower[i]) {                  // k は小さい順: 左の値 a_ik は、ここまでの項で決まっている
+                const m = mine.get(k), l = m.sl, p = Math.max(ready[k], update(l, m.terms));
+                for (const j of upper[k]) if (j !== i) mine.get(j).terms.push([p, l, at[k].get(j), D(k)]);
+                sT.push([p, l, S(k), D(k)]); rT.push([Math.max(p, doneAt.get(R(k))), l, R(k), D(k)]);
+            }
+            let p = 0; for (const j of upper[i]) p = Math.max(p, update(mine.get(j).sl, mine.get(j).terms));
+            p = Math.max(p, update(S(i), sT)); update(R(i), rT);
+            at2(p).push({ kind: 2, target: D(i), a: up0[i], b: S(i) }); ready[i] = p + 1;
+        }
+        const nUp = Math.max(phases.length, ...doneAt.values(), 0);
+        for (let p = 0; p < nUp; p++) at2(p);
+        const down = new Int32Array(n);
+        for (let i = n - 1; i >= 0; i--) down[i] = upper[i].reduce((m, j) => Math.max(m, down[j] + 1), 0);
+        const nDown = n ? Math.max(...down) + 1 : 0;
+        // ---- 表（どれも手間の多い順に並べ、スレッドへ順に配る）
+        const op = [], term = [], upAt = [], rhsT = [], rhsH = [], asm = [], nlT = [], flat = [0, 1], back = [], dCol = [], dnAt = [], bits = (x) => new Uint32Array(Float32Array.of(x).buffer)[0];
+        for (const list of phases) {
+            const from = op.length / 4;
+            for (const o of list.sort((a, b) => (b.terms?.length ?? 2) - (a.terms?.length ?? 2) || a.kind - b.kind)) {
+                if (o.kind === 2) { op.push(o.target, o.a, o.b, 2); continue; }
+                op.push(o.target, term.length / 2, term.length / 2 + o.terms.length, o.kind);
+                for (const [, l, u, d] of o.terms) term.push((l | (u & 0x7ff) << 21) >>> 0, (d | (u >>> 11) << 21) >>> 0);
+            }
+            upAt.push(from, op.length / 4);
+        }
+        for (const [i, list] of rhsAt.map((l, i) => [i, l]).sort((a, b) => b[1].length - a[1].length)) { rhsH.push(R(i), rhsT.length, rhsT.length + list.length, 0); for (const x of list) { x.k = rhsT.length; rhsT.push((x.a << 16 | x.b) >>> 0); } }
+        for (const [sl, list] of [...gather].sort((a, b) => b[1].length - a[1].length)) { asm.push(sl, nlT.length / 2, nlT.length / 2 + list.length, 0); for (const [src, v] of list) nlT.push(src, bits(v)); }
+        for (let i = 0; i < n; i++) for (let sl = low0[i]; sl <= R(i); sl++) if (!gather.has(sl)) flat.push(sl);
+        for (let l = 0; l < nDown; l++) {
+            const from = back.length / 4;
+            for (const i of [...down.keys()].filter((i) => down[i] === l).sort((a, b) => upper[b].length - upper[a].length)) { back.push(seq[i], up0[i], upper[i].length, dCol.length); for (const j of upper[i]) dCol.push(seq[j]); }
+            dnAt.push(from, back.length / 4);
+        }
+        const tab = [], off = {}, put = (k, a) => { while (tab.length & 3) tab.push(0); off[k] = tab.length; for (const v of a) tab.push(v); };
+        put('UPAT', upAt); put('DNAT', dnAt); put('OP', op); put('TERM', term); put('ASM', asm); put('NLT', nlT); put('FLAT', flat); put('RHSH', rhsH); put('RHST', rhsT); put('BACK', back); put('DCOL', dCol);
+        for (let i = 0; i < back.length; i += 4) tab[off.BACK + i + 3] += off.DCOL;
+        put('END', [0]); while (tab.length & 3) tab.push(0);
+        // ---- 係数: [線形の値（nSlot）, 右辺の係数]。つまみやスイッチが変わったら、ここだけ作り直す
+        const OFF_R = nSlot, cf = new Float32Array(Math.max(4, OFF_R + rhsT.length)), acc = new Float64Array(nSlot);
+        function coefs(dt, capK, swOn) {
+            acc.fill(0); acc[0] = 1; acc[1] = -1; let k = 0; const rc = (v) => { cf[OFF_R + rhsList[k++].k] = v; };
+            linear(dt, capK, swOn, (r, w, p, m, g) => {
+                if (fixed[r]) return;
+                const i = seqOf[r];
+                for (const [q, sg] of [[p, 1], [m, -1]]) if (q >= 0 && !fixed[q]) { if (q !== r) acc[at[i].get(seqOf[q])] += sg * w * g; acc[S(i)] += sg * w * g; }
+                for (const [q, sg] of [[p, 1], [m, -1]]) if (q >= 0 && fixed[q]) rc(-sg * w * g);
+            }, (r, a, b, c) => { if (!fixed[r]) rc(c); });
+            for (let sl = 0; sl < nSlot; sl++) cf[sl] = acc[sl];
+        }
+        return { n, tab: Uint32Array.from(tab), off, cf, coefs, nSlot, nWork, nUp, nDown, OFF_R, ZERO, ops: nOps, nAsm: asm.length / 4, nFlat: flat.length, nRhs: rhsH.length / 4 };
+    }
+
+    // 配列 name の添字を、big の at 番目からの添字に書き換える
+    function shift(code, name, at) {
+        const re = new RegExp(`\\b${name}\\[`, 'g'); let out = '', i = 0;
+        for (let m; (re.lastIndex = i, m = re.exec(code));) {
+            let j = re.lastIndex, d = 1;
+            for (; d; j++) d += code[j] === '[' ? 1 : code[j] === ']' ? -1 : 0;
+            out += code.slice(i, m.index) + `big[${at}u + (${shift(code.slice(re.lastIndex, j - 1), name, at)})]`; i = j;
+        }
+        return out + code.slice(i);
+    }
+    const wgslTick = (P, Y, o) => {
+        const PLAIN = 14;
+        const WG = o.wg, cols = P.nl.some(([p]) => p !== undefined && o.gated.has(o.type[p]));
+        // 共有メモリに置く順（よく使うものから）。入りきらないものは、同じ添字のまま GPU の大きいメモリに置く
+        const arrays = [['sW', Y.nWork], ['sVN', P.N], ['sC', 3 * P.NE], ['sP', P.MP], ['sL', Y.nSlot], ['sVI', P.N], ['sX', P.MP], ['sPF', P.MP], ['sV', P.N]].map(([k, n]) => [k, Math.max(1, n)]);
+        let room = o.room - 256 - 4 * (2 * (P.NS + P.ND) + 2 * P.NE * (cols ? 1 : 0) + P.NI + 16), big = 0, decl = ''; const moved = [];
+        for (const [k, n] of arrays) if (4 * n <= room) { room -= 4 * n; decl += `var<workgroup> ${k}: array<f32, ${n}>;\n`; } else { moved.push([k, big]); big += n; }
+        if (room < 0) throw new Error('回路が大きすぎます（電源と IC の出力の数が、共有メモリに入りません）');
+        let code = head(P, WG) + /* wgsl */ `
+struct Run { n: u32, tick0: u32, t0: u32, ampOn: u32, capK: f32, dt: f32, a: f32, b: f32 }
+@group(1) @binding(0) var<uniform> RUN: Run;
+@group(1) @binding(1) var<storage, read> scales: array<f32>;
+@group(1) @binding(2) var<storage, read_write> q: array<f32>;
+@group(1) @binding(3) var<storage, read_write> acc: array<f32>;     // [0, EP): 部品の電荷の合計、EP: 反復の最大、EP + 1 から: プローブ（番号 × batchCap + 刻み）
+@group(1) @binding(4) var<storage, read> tab: array<vec4<u32>>;
+@group(1) @binding(5) var<storage, read_write> big: array<f32>;
+const BC = ${o.batchCap}u;
+const MAXIT = ${o.maxIt}u;
+const TOL: f32 = ${lit(o.stepTol)};
+${Object.entries(Y.off).map(([k, v]) => `const T_${k} = ${v}u;`).join('\n')}
+${decl}
+var<workgroup> sE: array<f32, ${Math.max(1, P.NS + P.ND)}>;
+var<workgroup> sSw: array<vec2<f32>, ${cols ? Math.max(1, P.NE) : 1}>;     // IC の足と接点の素子: (強さ, 相手の電圧)
+var<workgroup> wStep: atomic<u32>;
+var<workgroup> wBad: atomic<u32>;
+var<workgroup> wNegs: atomic<u32>;
+var<workgroup> wBig: atomic<u32>;
+var<workgroup> wDone: u32;
+var<workgroup> wIt: u32;
+${P.NI ? icWgsl(P, o) : ''}
+// 素子 e の、今の電圧での直線（電流 = 微分 × 電圧 + 残り）。sC = [ポート 0 の微分 …, ポート 1 の微分 …, −残り …]
+fn evalNl(e: u32) {
+    let t = nlTab[2u * e];
+    let h = partH[t.x];
+    let q = partP[t.x];
+    let u = sP[t.y];
+    var i = 0.0; var d0 = 0.0; var d1 = 0.0; var u1 = 0.0;
+    if (t.z != NONE) { u1 = sP[t.z]; }
+    if (h.x == ${T.DIODE}u) { let c = diode(u, q.x, q.y); i = c.x; d0 = c.y; }
+    else if (h.x == ${T.OPGM}u) { let th = tanh(clamp(q.y * u / q.z, -15.0, 15.0)); i = -q.z * th; d0 = -q.y * (1.0 - th * th); }
+    else if (h.x == ${T.NMOS}u || h.x == ${T.PMOS}u) {      // PMOS は (S − G, D − G) のポートで、S → D の向き。a = D なので符号を返す
+        let s = select(1.0, -1.0, h.x == ${T.PMOS}u);
+        let f = hmos(u, q.x, q.y);
+        let r = hmos(u1, q.x, q.y);
+        i = s * (f.x - r.x); d0 = s * f.y; d1 = -s * r.y;
+    }
+    else if (h.x == ${T.PIN}u || h.x == ${T.CONTACT}u) { let w = sSw[${cols ? 'e' : '0'}]; i = w.x * (u - w.y); d0 = w.x; }
+    else {
+        let g = 1.0 / q.x;
+        let tg = opTarget(u, u1, q.y, q.z);
+        i = g * (u - tg.x); d0 = g * (1.0 - tg.y); d1 = -g * tg.z;
+    }
+    var rest = i - d0 * (u - sPF[t.y]);
+    if (t.z != NONE) { rest -= d1 * (u1 - sPF[t.z]); }
+    sC[e] = d0; sC[NE + e] = d1; sC[2u * NE + e] = -rest;
+}
+fn eSrc(s: u32, tick: u32) -> f32 {
+    let q = partP[srcTab[s].w];
+    let w = q.w * RUN.dt * 1e-9;           // 1 刻みに進む周期の数
+    let ph = fract(fract(f32(tick >> 12u) * (w * 4096.0)) + f32(tick & 4095u) * w);
+    return q.y + select(0.0, q.z * sin(6.2831853 * ph), RUN.ampOn != 0u);
+}
+// 部品 p の a → b の電流（確定した電圧で。部品の電荷の合計に使う）
+fn current(p: u32) -> f32 {
+    let h = partH[p];
+    let q = partP[p];
+    if (h.y == NONE || h.z == NONE) { return 0.0; }
+    let va = sVN[h.y];
+    let vb = sVN[h.z];
+    if (h.x == ${T.SWITCH}u) { return select(0.0, (va - vb) / q.x, partX[p].z == 1u); }
+    if (h.x == ${T.CONTACT}u) { return sSw[${cols ? 'partX[p].w' : '0'}].x * (va - vb); }
+    if (h.x == ${T.PIN}u) {
+        if (partX[p].w != NONE) { let w = sSw[${cols ? 'partX[p].w' : '0'}]; return w.x * (va - w.y); }
+        if (partX[p].y != NONE) { return (va - sE[partX[p].y]) * bitcast<f32>(srcTab[partX[p].y].z); }
+        return 0.0;
+    }
+    if (h.x == ${T.BJT}u) { let g = sVN[h.w]; return q.z * (diode(q.z * (g - vb), q.x, q.y).x - diode(q.z * (g - va), q.x, q.y).x); }
+    if (h.x == ${T.NMOS}u) { let g = sVN[h.w]; return hmos(g - vb, q.x, q.y).x - hmos(g - va, q.x, q.y).x; }
+    if (h.x == ${T.PMOS}u) { let g = sVN[h.w]; return hmos(va - g, q.x, q.y).x - hmos(vb - g, q.x, q.y).x; }
+    if (h.x == ${T.RESISTOR}u) { return (va - vb) / q.x; }
+    if (h.x == ${T.DIODE}u) { return diode(va - vb, q.x, q.y).x; }
+    if (h.x == ${T.CAP}u) { return q.x / (RUN.dt * RUN.capK) * ((va - vb) - (sV[h.y] - sV[h.z])); }
+    if (h.x == ${T.VSRC}u) { return (va - vb - sE[partX[p].y]) / q.x; }
+    let vg = sVN[h.w];
+    let vd = sVN[partX[p].x];
+    if (h.x == ${T.OPGM}u) { return (va - vb) / q.x - q.z * tanh(clamp(q.y * (vg - vd) / q.z, -15.0, 15.0)); }
+    let tg = opTarget(vg - vd, vb - vg, q.y, q.z);
+    return (va - (vd + tg.x)) / q.x;
+}
+fn cof(i: u32) -> f32 { return mat[i >> 2u][i & 3u]; }
+fn tv(i: u32) -> vec4<u32> { return tab[i]; }
+fn tb(i: u32) -> u32 { return tv(i >> 2u)[i & 3u]; }
+fn xAt(i: u32) -> f32 {                    // 右辺の材料: 接点の電圧（刻みの始め）、起電力、0
+    if (i < N) { return sV[i]; }
+    if (i < NX) { return sE[i - N]; }
+    return 0.0;
+}
+// 仕事 1 つ: 値 −= Σ 左 × 上 ÷ 対角（kind 1 は 0 から = 部分和）。kind 2 = 対角を作って、逆数にする
+fn runOp(k: u32) {
+    let o = tv((T_OP >> 2u) + k);
+    if (o.w == 2u) {
+        var d = sW[o.z];
+        for (var c = o.y; c < o.z; c++) { d -= sW[c]; }
+        if (d < 0.0) { atomicAdd(&wNegs, 1u); }
+        if (abs(d) < 1e-20) { d = 1e-20; }
+        sW[o.x] = 1.0 / d;
+        return;
+    }
+    var a = 0.0;
+    if (o.w == 0u) { a = sW[o.x]; }
+    for (var j = o.y; j < o.z; j++) {
+        let v = tv((T_TERM >> 2u) + (j >> 1u));
+        let x = select(v.xy, v.zw, (j & 1u) == 1u);
+        a -= sW[x.x & 0x1fffffu] * sW[(x.x >> 21u) | ((x.y >> 21u) << 11u)] * sW[x.y & 0x1fffffu];
+    }
+    sW[o.x] = a;
+}
+fn nlTerm(j: u32) -> vec2<u32> { let v = tv((T_NLT >> 2u) + (j >> 1u)); return select(v.xy, v.zw, (j & 1u) == 1u); }
+// 組み立てて、解く
+fn solve(tid: u32, damp: f32) {
+    for (var i = tid; i < ${Y.nAsm}u; i += WG) {
+        let g = tv((T_ASM >> 2u) + i);
+        var a = sL[g.x];
+        for (var j = g.y; j < g.z; j++) { let x = nlTerm(j); a += bitcast<f32>(x.y) * sC[x.x]; }
+        sW[g.x] = a;
+    }
+    for (var i = tid; i < ${Y.nFlat}u; i += WG) { let j = tb(T_FLAT + i); sW[j] = sL[j]; }
+    BARRIER
+    if (damp > 0.0) {                          // 仮のコンデンサ: 前の反復の電圧へ引き止める
+        for (var i = tid; i < ${Y.n}u; i += WG) { let h = tv((T_BACK >> 2u) + i); let r = h.y + h.z; sW[r] += damp; sW[r + 1u] += damp * sVI[h.x]; }
+        BARRIER
+    }
+    for (var l = 0u; l < ${Y.nUp}u; l++) {
+        let e = tb(T_UPAT + 2u * l + 1u);
+        for (var k = tb(T_UPAT + 2u * l) + tid; k < e; k += WG) { runOp(k); }
+        BARRIER
+    }
+    for (var l = 0u; l < ${Y.nDown}u; l++) {
+        let e = tb(T_DNAT + 2u * l + 1u);
+        for (var k = tb(T_DNAT + 2u * l) + tid; k < e; k += WG) {
+            let h = tv((T_BACK >> 2u) + k);        // (接点, 上の列の先頭, その数, 相手の接点の表)
+            let sS = h.y + h.z;
+            var v = sW[sS + 1u];
+            for (var c = 0u; c < h.z; c++) { v -= sW[h.y + c] * sVN[tb(h.w + c)]; }
+            sVN[h.x] = v * sW[sS + 2u];
+        }
+        BARRIER
+    }
+}
+
+@compute @workgroup_size(${WG})
+fn main(@builtin(local_invocation_index) tid: u32) {
+    for (var i = tid; i < N; i += WG) { let c = nodeInfo[i]; if (c.x > 0.0) { sV[i] = q[u32(c.w)] / c.x; } else { sV[i] = 0.0; } }
+    ${P.NI ? 'for (var s = tid; s < NS + ND; s += WG) { sE[s] = bitcast<f32>(icState[OFF_E + s]); }' : ''}
+    if (RUN.t0 == 0u) { for (var p = tid; p < EP; p += WG) { acc[p] = 0.0; } }
+    if (tid == 0u) { wIt = select(u32(acc[EP]), 0u, RUN.t0 == 0u); }
+    for (var i = tid; i < ${Y.nSlot}u; i += WG) { sL[i] = cof(i); }
+    BARRIER
+    let n = RUN.n;
+    for (var t = 0u; t < n; t++) {
+        let tick = RUN.tick0 + t;
+        let scale = scales[t];
+        for (var i = tid; i < N; i += WG) { if (isFixed(i)) { let v = nodeInfo[i].y * scale; sV[i] = v; sVN[i] = v; } }
+        for (var s = tid; s < NS; s += WG) { if (srcTab[s].w != NONE) { sE[s] = eSrc(s, tick); } }
+        ${P.NI ? `for (var s = tid; s < NS + ND; s += WG) { sEp[s] = sE[s]; }
+        BARRIER
+        for (var i = tid; i < NI; i += WG) { icStep(i, t); }
+        BARRIER
+        ${cols ? 'for (var e = tid; e < NE; e += WG) { let x = nlTab[2u * e + 1u]; if (x.w == 1u) { sSw[e] = vec2<f32>(select(0.0, bitcast<f32>(x.z), ((sIcOut[x.x] >> x.y) & 1u) == 1u), 0.0); } }' : ''}` : ''}
+        BARRIER
+        // 1. 刻みの間は変わらないもの: 右辺の線形の項、ポートの始めの値と、一定の接点の分
+        for (var k = tid; k < ${Y.nRhs}u; k += WG) {
+            let h = tv((T_RHSH >> 2u) + k);
+            var a = 0.0;
+            for (var j = h.y; j < h.z; j++) { let x = tb(T_RHST + j); a += cof(${Y.OFF_R}u + j) * (xAt(x >> 16u) - xAt(x & 0xffffu)); }
+            sL[h.x] = a;
+        }
+        for (var r = tid; r < MP; r += WG) {
+            let pt = portTab[r];
+            let va = sV[pt.x]; let vb = sV[pt.y];
+            sP[r] = va - vb;
+            sPF[r] = select(0.0, va, isFixed(pt.x)) - select(0.0, vb, isFixed(pt.y));
+        }
+        BARRIER
+        // 2. ニュートン法。${PLAIN} 回で収束しなければ、刻みの始めへ戻り、全部の接点に仮のコンデンサ lam を付けて進む（1 反復 = 仮の時間の 1 刻み）。
+        // 正帰還で倒れる途中の回路（マルチバイブレーター、シュミット）も、実物が倒れる向きへ進み、落ち着いた所で止まる。
+        //   行列式が負 = コンデンサが足りず、逆へ進む所。または 1 回の動きが大きすぎる → その 1 歩を取り消して、コンデンサを増やす。動きが小さい → 減らす
+        // 最後は仮のコンデンサなしで収束を確かめる。回数が尽きたら、進んだ所までを答えにする（次の刻みが、続きから倒れていく）
+        var it = 0u;
+        var lam = 0.0;
+        var tail = 0u;
+        loop {
+            if (it >= MAXIT) { break; }
+            if (it == ${PLAIN}u) {
+                lam = 1000.0;
+                for (var i = tid; i < N; i += WG) { sVI[i] = sV[i]; }
+                for (var r = tid; r < MP; r += WG) { sP[r] = sV[portTab[r].x] - sV[portTab[r].y]; }
+                BARRIER
+            }
+            for (var e = tid; e < NE; e += WG) { evalNl(e); }
+            if (tid == 0u) { atomicStore(&wStep, 0u); atomicStore(&wNegs, 0u); atomicStore(&wBig, 0u); }
+            BARRIER
+            solve(tid, lam);
+            it++;
+            let soft = lam > 0.0;
+            if (soft) {
+                for (var r = tid; r < MP; r += WG) { let pt = portTab[r]; atomicMax(&wBig, bitcast<u32>(abs(sVN[pt.x] - sVN[pt.y] - sVI[pt.x] + sVI[pt.y]))); }
+                BARRIER
+                if (tid == 0u) {
+                    let m = bitcast<f32>(atomicLoad(&wBig));
+                    wDone = select(select(0u, 2u, m < 0.3), 1u, (atomicLoad(&wNegs) & 1u) == 1u || !(m <= 1.5));
+                }
+                let next = workgroupUniformLoad(&wDone);
+                if (next == 1u) { lam *= 3.0; continue; }
+                if (next == 2u) { lam *= 0.2; }
+                if (lam < 1e-4) { lam = 0.0; }
+                for (var i = tid; i < N; i += WG) { sVI[i] = sVN[i]; }
+            }
+            for (var r = tid; r < MP; r += WG) {
+                let pt = portTab[r];
+                let u = sP[r];
+                let full = u - (sVN[pt.x] - sVN[pt.y]);
+                let lim = bitcast<f32>(pt.z);
+                var x = clamp(full, -lim, lim);
+                let d = nlTab[2u * (pt.w & 0xffffu)].x;
+                if (partH[d].x == ${T.DIODE}u) { x = u - junction(u, u - full, partP[d].x, partP[d].y); }
+                sP[r] = u - x;
+                atomicMax(&wStep, bitcast<u32>(abs(x) / (1.0 + 10.0 * abs(u))));      // 収束の幅 = 0.1 mV + 電圧の 0.1 %（SPICE と同じ考え）
+            }
+            BARRIER
+            if (soft) { continue; }
+            if (tid == 0u) { wDone = select(0u, 1u, bitcast<f32>(atomicLoad(&wStep)) < TOL); }
+            if (workgroupUniformLoad(&wDone) != 0u) { break; }
+            // 仮のコンデンサを外して 10 回たっても幅に入らないのは、単精度の丸めが高い利得で増えて揺れているとき。仮のコンデンサを外す直前の答えを使う
+            if (it > ${PLAIN}u) { tail++; if (tail >= 10u) { lam = 1.0; break; } }
+        }
+        if (lam > 0.0) { for (var i = tid; i < N; i += WG) { sVN[i] = sVI[i]; } }        // 収束の確認が取れなかった刻み
+        // 3. 確定
+        if (tid == 0u) { atomicStore(&wBad, 0u); }
+        BARRIER
+        for (var i = tid; i < N; i += WG) {
+            let v = sVN[i];
+            if (!(abs(v) < 1e3)) { atomicMax(&wBad, 1u); }      // 収束しないまま壊れた刻みは捨てて、前の電圧を保つ
+            let slot = u32(nodeInfo[i].z);
+            if (slot > 0u) { acc[EP + 1u + (slot - 1u) * BC + RUN.t0 + t] = v; }
+        }
+        ${P.NI ? 'for (var j = tid; j < ND; j += WG) { let slot = u32(nodeInfo[N + j].z); if (slot > 0u) { acc[EP + 1u + (slot - 1u) * BC + RUN.t0 + t] = sE[NS + j]; } }' : ''}
+        BARRIER
+        let ok = atomicLoad(&wBad) == 0u;
+        if (ok) { for (var p = tid; p < EP; p += WG) { acc[p] += current(p) * RUN.dt; } }
+        if (tid == 0u) { wIt = max(wIt, it); }
+        BARRIER
+        if (ok) { for (var i = tid; i < N; i += WG) { sV[i] = sVN[i]; } }
+        BARRIER
+    }
+    for (var i = tid; i < N; i += WG) { let c = nodeInfo[i]; if (c.x > 0.0) { q[u32(c.w)] = sV[i] * c.x; } }
+    ${P.NI ? 'for (var j = tid; j < ND; j += WG) { let c = nodeInfo[N + j]; q[u32(c.w)] = sE[NS + j] * c.x; } for (var s = tid; s < NS + ND; s += WG) { icState[OFF_E + s] = bitcast<u32>(sE[s]); }' : ''}
+    if (tid == 0u) { acc[EP] = f32(wIt); }
+}
+`;
+        for (const [k, at] of moved) code = shift(code, k, at);
+        code = code.replace(/BARRIER/g, moved.length ? 'workgroupBarrier(); storageBarrier();' : 'workgroupBarrier();');
+        return { code, big, moved: moved.map((m) => m[0]) };
+    };
+
     async function createDK(device, f, opt = {}) {
         const dt = opt.dt, batchCap = opt.batchCap ?? 1024;
-        const maxIt = opt.maxIt ?? (f.partType.includes(T.BJT) ? 100 : 50), stepTol = opt.stepTol ?? 1e-4, maxStep = opt.maxStep ?? 0.5, maxStepOp = opt.maxStepOp ?? 1e6;      // 収束の幅 1e-4 V（1e-5 と結果は同じで 1 割速い。1e-3 では 48 kHz の刻みで壊れた）
+        const maxIt = 250, stepTol = opt.stepTol ?? 1e-4, maxStep = opt.maxStep ?? 0.5, maxStepOp = opt.maxStepOp ?? 1e6;      // 収束の幅 1e-4 V（1e-5 と結果は同じで 1 割速い。1e-3 では 48 kHz の刻みで壊れた）
         const probes = opt.probes ?? [];
         const P = plan(f);
-        // サブグループ: デバイスが subgroups を持ち（initDevice が頼む）、ポートが 31 本まで。opt.sg = false で切る
-        const sg = opt.sg !== false && device.features.has('subgroups') && P.MP > 0 && P.MP < 32;
         const { N, EP, NE, MP, NS, ND, NI } = P;
-        // 共有メモリに載るか
-        const room = device.limits.maxComputeWorkgroupStorageSize;
-        const bytes = Math.max(N * (2 * N + NS + NE), N * (N + NS) + N * NE + MP * NE + MP * (MP + 1) + 3 * N + 2 * (NS + ND) + 5 * MP + 5 * NE + EP + NI + 8) * 4 + 256;
-        if (bytes > room) throw new Error(`回路が大きすぎます（接点 ${N}、非線形の素子 ${NE}。要る共有メモリ ${Math.ceil(bytes / 1024)} KB、上限 ${Math.floor(room / 1024)} KB）`);
+        const wg = Math.min(opt.wg ?? 256, device.limits.maxComputeInvocationsPerWorkgroup, device.limits.maxComputeWorkgroupSizeX), Y = symbolic(P, f), room = Math.min(opt.room ?? 1e9, device.limits.maxComputeWorkgroupStorageSize);
         if (N === 0) throw new Error('createDK: 接点がありません');
         const S = GPUBufferUsage.STORAGE, DST = GPUBufferUsage.COPY_DST, SRC = GPUBufferUsage.COPY_SRC, U = GPUBufferUsage.UNIFORM;
         const buf = (data, usage) => {
@@ -720,6 +751,7 @@ fn icStep(ic: u32, t: u32) {
             b.unmap();
             return b;
         };
+        const W = wgslTick(P, Y, { dt, batchCap, maxIt, stepTol, wg, room, type: f.partType, gated: new Set([T.PIN, T.CONTACT]) });
         const nodeInfo = new Float32Array(4 * (N + ND));
         [...P.order, ...P.driven].forEach((n, i) => { nodeInfo.set([f.nodeC[n], f.nodeFixed[n], probes.indexOf(n) + 1, n], 4 * i); });
         const partH = new Uint32Array(4 * Math.max(1, EP)), partX = new Uint32Array(4 * Math.max(1, EP)), partP = new Float32Array(4 * Math.max(1, EP));
@@ -736,14 +768,14 @@ fn icStep(ic: u32, t: u32) {
         P.ports.forEach(([a, b, kind, e, slot], r) => { portTab.set([a, b], 4 * r); portLim[4 * r + 2] = kind === 'd' ? maxStep : kind === 'm' ? Math.max(2, 4 * maxStep) : maxStepOp; portTab[4 * r + 3] = e | slot << 16; });
         const srcTab = new Uint32Array(4 * Math.max(1, NS)), srcF = new Float32Array(srcTab.buffer);
         P.src.forEach(([a, b, g, p], s) => { srcTab.set([a, b, 0, p], 4 * s); srcF[4 * s + 2] = g; });
-        const matLen = N * (N + NS) + N * NE + MP * NE, NA = f.N;
+        const NA = f.N;
         const q = new Float32Array(NA);
         if (opt.initV) for (let n = 0; n < NA; n++) q[n] = f.nodeC[n] > 0 ? opt.initV[n] * f.nodeC[n] : 0;
         const accLen = EP + 1 + probes.length * batchCap;
         const B = {
             nodeInfo: buf(nodeInfo, S), partH: buf(partH, S), partX: buf(partX, S | DST), partP: buf(partP, S | DST),
-            nlTab: buf(nlTab, S), portTab: buf(portTab, S), srcTab: buf(srcTab, S | DST), mat: buf(new Float32Array(Math.max(4, matLen)), S),
-            pre: buf(new Float32Array([dt, 1, 0, 0]), U | DST), run: buf(new Uint32Array(8), U | DST),
+            nlTab: buf(nlTab, S), portTab: buf(portTab, S), srcTab: buf(srcTab, S | DST), mat: buf(Y.cf, S | DST), tab: buf(Y.tab, S), big: buf(new Float32Array(Math.max(4, W.big)), S),
+            run: buf(new Uint32Array(8), U | DST),
             scales: buf(new Float32Array(CHUNK), S | DST), q: buf(q, S | SRC | DST), acc: buf(new Float32Array(accLen), S | SRC),
         };
         if (NI) {
@@ -752,40 +784,33 @@ fn icStep(ic: u32, t: u32) {
             P.driven.forEach((n, j) => { stF[P.stateLen + NS + j] = opt.initV?.[n] ?? 0; });
             B.icDef = buf(P.def, S); B.icState = buf(st, S | SRC | DST);
         }
-        const [preMod, tickMod] = await Promise.all([compile(device, wgslPre(P), 'dk-pre'), compile(device, wgslTick(P, { dt, batchCap, maxIt, stepTol, pivot: opt.pivot === true, predict: opt.predict === true, reeval: opt.reeval === true, sg }), 'dk-tick')]);
+        const tickMod = await compile(device, opt.patch ? opt.patch(W.code) : W.code, 'dk');
         const ro = 'read-only-storage', C = GPUShaderStage.COMPUTE;
-        const l0 = device.createBindGroupLayout({ entries: [...Array(7)].map((_, i) => ({ binding: i, visibility: C, buffer: { type: ro } })).concat([{ binding: 7, visibility: C, buffer: { type: 'storage' } }]) });
-        const g0 = device.createBindGroup({ layout: l0, entries: ['nodeInfo', 'partH', 'partX', 'partP', 'nlTab', 'portTab', 'srcTab', 'mat'].map((k, i) => ({ binding: i, resource: { buffer: B[k] } })) });
-        const l0r = device.createBindGroupLayout({ entries: [...Array(8)].map((_, i) => ({ binding: i, visibility: C, buffer: { type: ro } })) });
+        const names = ['nodeInfo', 'partH', 'partX', 'partP', 'nlTab', 'portTab', 'srcTab', 'mat'];
+        const l0r = device.createBindGroupLayout({ entries: names.map((k, i) => ({ binding: i, visibility: C, buffer: { type: ro } })) });
         const g0r = device.createBindGroup({ layout: l0r, entries: ['nodeInfo', 'partH', 'partX', 'partP', 'nlTab', 'portTab', 'srcTab', 'mat'].map((k, i) => ({ binding: i, resource: { buffer: B[k] } })) });
-        const lPre = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, buffer: { type: 'uniform' } }] });
-        const gPre = device.createBindGroup({ layout: lPre, entries: [{ binding: 0, resource: { buffer: B.pre } }] });
         const lTick = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, buffer: { type: 'uniform' } }, { binding: 1, visibility: C, buffer: { type: ro } },
-            { binding: 2, visibility: C, buffer: { type: 'storage' } }, { binding: 3, visibility: C, buffer: { type: 'storage' } }] });
-        const gTick = device.createBindGroup({ layout: lTick, entries: ['run', 'scales', 'q', 'acc'].map((k, i) => ({ binding: i, resource: { buffer: B[k] } })) });
+            { binding: 2, visibility: C, buffer: { type: 'storage' } }, { binding: 3, visibility: C, buffer: { type: 'storage' } }, { binding: 4, visibility: C, buffer: { type: ro } }, { binding: 5, visibility: C, buffer: { type: 'storage' } }] });
+        const gTick = device.createBindGroup({ layout: lTick, entries: ['run', 'scales', 'q', 'acc', 'tab', 'big'].map((k, i) => ({ binding: i, resource: { buffer: B[k] } })) });
         const lIc = NI ? device.createBindGroupLayout({ entries: [{ binding: 0, visibility: C, buffer: { type: ro } }, { binding: 1, visibility: C, buffer: { type: 'storage' } }] }) : null;
         const gIc = NI ? device.createBindGroup({ layout: lIc, entries: [{ binding: 0, resource: { buffer: B.icDef } }, { binding: 1, resource: { buffer: B.icState } }] }) : null;
-        const prePipe = await device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: [l0, lPre] }), compute: { module: preMod, entryPoint: 'main' } });
         const tickPipe = await device.createComputePipelineAsync({ layout: device.createPipelineLayout({ bindGroupLayouts: NI ? [l0r, lTick, lIc] : [l0r, lTick] }), compute: { module: tickMod, entryPoint: 'main' } });
 
         let capK = 1, ampOn = 1, tick = 0, lastScale = 1;
         // 電源の立ち上がり（circuit.riseNs）: create と同じく、刻みの時刻で 0 → 1
         const scaleAt = (k) => f.riseNs > 0 ? Math.min(1, (k * dt) / f.riseNs) : 1;
-        function precompute() {
-            device.queue.writeBuffer(B.pre, 0, new Float32Array([dt, capK, 0, 0]));
-            const enc = device.createCommandEncoder(), pass = enc.beginComputePass();
-            pass.setPipeline(prePipe); pass.setBindGroup(0, g0); pass.setBindGroup(1, gPre); pass.dispatchWorkgroups(1); pass.end();
-            device.queue.submit([enc.finish()]);
-        }
+        const swOn = (p) => partX[4 * p + 2] === 1;
+        function precompute() { Y.coefs(dt, capK, swOn); device.queue.writeBuffer(B.mat, 0, Y.cf); }       // つまみ、電源、スイッチが変わったとき
         precompute();
         const runWords = new ArrayBuffer(32), runU = new Uint32Array(runWords), runF = new Float32Array(runWords), scales = new Float32Array(CHUNK);
         const freeReadbacks = [];
         const rbBytes = (NA + accLen) * 4;
+        const chunk = Math.max(16, Math.min(CHUNK, Math.floor(1e6 / (maxIt * (4 + 0.35 * (Y.nUp + Y.nDown) + Y.ops / 400)))));      // どの刻みも収束しなくても、1 回の投入が 1 秒ほどで済む長さ（2 秒で GPU のドライバーに止められる）
         async function runBatch(n, { read = true } = {}) {
             if (n > batchCap) throw new Error(`n = ${n} が batchCap = ${batchCap} を超えています`);
             const t0 = performance.now();
-            for (let done = 0; done < n; done += CHUNK) {
-                const m = Math.min(CHUNK, n - done);
+            for (let done = 0; done < n; done += chunk) {
+                const m = Math.min(chunk, n - done);
                 for (let k = 0; k < m; k++) scales[k] = scaleAt(tick + done + k);
                 runU[0] = m; runU[1] = (tick + done) >>> 0; runU[2] = done; runU[3] = ampOn; runF[4] = capK; runF[5] = dt;
                 device.queue.writeBuffer(B.run, 0, runWords);
@@ -823,7 +848,7 @@ fn icStep(ic: u32, t: u32) {
             packP(p);
             device.queue.writeBuffer(B.partP, p * 16, partP, p * 4, 4);
             const s = P.srcOf[p];
-            if (f.partType[p] === T.VSRC) { srcF[4 * s + 2] = 1 / f.partP0[p]; device.queue.writeBuffer(B.srcTab, 16 * s, srcTab, 4 * s, 4); }
+            if (s !== NONE && f.partType[p] === T.VSRC) { srcF[4 * s + 2] = 1 / f.partP0[p]; device.queue.writeBuffer(B.srcTab, 16 * s, srcTab, 4 * s, 4); }
             precompute();
             return true;
         }
@@ -863,7 +888,7 @@ fn icStep(ic: u32, t: u32) {
         }
         const voltage = (out, n) => f.nodeC[n] > 0 ? out.q[n] / f.nodeC[n] : f.nodeFixed[n] * out.scale;
         const destroy = () => { Object.values(B).forEach(b => b.destroy()); freeReadbacks.forEach(b => b.destroy()); };
-        return { kind: 'dk', N, EL: 0, EP, NC: 1, NE, MP, NS, sg, dt, batchCap, K: MP, vramBytes: Object.values(B).reduce((s, b) => s + b.size, 0),
+        return { kind: 'dk', N, EL: 0, EP, NC: 1, NE, MP, NS, slots: Y.nSlot, ops: Y.ops, levels: [Y.nUp, Y.nDown], moved: W.moved, dt, batchCap, K: MP, vramBytes: Object.values(B).reduce((s, b) => s + b.size, 0),
             get tick() { return tick; }, runBatch, setPart, settle, voltage, destroy,
             setInput, setAllInputs, readIcState, icExt: P.ext };
     }

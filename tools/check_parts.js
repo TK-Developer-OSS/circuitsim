@@ -1,5 +1,5 @@
 // Author: TK-Developer-OSS <tk.oss.developer@gmail.com>
-// 工作でよく使う定番の部品と回路を、手で計算できる答えと照らし合わせる（DK 法の版。印のあるものは集中定数の版でも）。
+// 工作でよく使う定番の部品と回路を、手で計算できる答えと照らし合わせる（sim/dk.js。印のあるものは集中定数の版でも）。
 //   node tools/run_bench.mjs --file=tools/check_parts.js        （約 1 分）
 //   分けて同時に流すとき: "--page=bench.html?only=状態のある" と "--page=bench.html?only=!状態のある"
 // 見るもの: トランジスタの増幅と飽和（NPN / PNP / ダーリントン / 抵抗入り）、2 石の点滅、555、555 + 4017 の流れる LED、74HC14 と 4060 の RC 発振、MOSFET（N / P）、JFET、
@@ -144,6 +144,20 @@
     await T('JFET と 2N7000', async (n) => {
         const r = await run([VS(9), fp('Q1', '2SK170', 'P:TO-92', { 1: 'D', 2: G, 3: 'S' }, { 1: 'D', 2: 'G', 3: 'S' }), R('R1', '100', V, 'D'), R('R2', '1', 'S', G), fp('Q2', '2N7000', 'P:TO-92', { 1: G, 2: V, 3: 'N' }), R('R3', '1k', V, 'N')], ['D', 'N'], 1e4, 0.02);
         check(n, near(r.last.D, 9 - 0.6, 0.1) && r.last.N < 0.05, r.last, r);
+    });
+    // ---- 規模: 同じ点滅回路を並べても、多段につないでも、同じ解き方で動く（手間は規模にほぼ比例。途中で急に遅くなったり、開けなくなったりしない）
+    const blink = (j) => { const n = (x) => x + j; return [R('RA' + j, '1k', V, n('LA')), LED('DA' + j, n('LA'), n('CA')), R('RB' + j, '1k', V, n('LB')), LED('DB' + j, n('LB'), n('CB')), R('RC' + j, '47k', V, n('BA')), R('RD' + j, '47k', V, n('BB')),
+        C('C1' + j, '10u', n('CA'), n('BB')), C('C2' + j, '10u', n('CB'), n('BA')), Q('Q1' + j, '2SC1815', n('BA'), n('CA'), G), Q('Q2' + j, '2SC1815', n('BB'), n('CB'), G)]; };
+    for (const k of [1, 8, 32]) await T(`規模: 点滅回路 ${k} 組`, async (n) => {
+        const r = await run([VS(9), ...Array.from({ length: k }, (_, j) => blink(j)).flat()], ['CA0', 'CB' + (k - 1)], 33000, 3);
+        const p = r.wave.map((w) => period(w, r.dt, 3)), mx = Math.max(...r.wave.flatMap((w) => [Math.max(...w), -Math.min(...w)]));
+        check(n, p.every((x) => near(x, 0.6, 0.06)) && mx < 9.1 && r.us < 12 + 1.5 * k, { period: p.map((x) => x.toFixed(3)).join('/'), max: mx, limit: 12 + 1.5 * k }, r);
+    });
+    await T('規模: 24 段のアンプ（電源を通じて発振する）', async (n) => {       // 正帰還で飛び移る所でも、電圧が電源の外へ出ない
+        const L = [VS(9)]; for (let j = 0; j < 24; j++) L.push(R('RF' + j, '100', j ? 'P' + j : V, 'P' + (j + 1)), R('R1' + j, '47k', 'P' + (j + 1), 'B' + j), R('R2' + j, '10k', 'B' + j, G), R('RK' + j, '4.7k', 'P' + (j + 1), 'K' + j), R('RE' + j, '1k', 'E' + j, G),
+            C('CE' + j, '10u', 'E' + j, G), C('CI' + j, '1u', j ? 'K' + (j - 1) : G, 'B' + j), Q('Q' + j, '2SC1815', 'B' + j, 'K' + j, 'E' + j));
+        const r = await run(L, ['K0', 'K12', 'K23'], 33000, 0.4), mx = Math.max(...r.wave.map((w) => Math.max(...w))), mn = Math.min(...r.wave.map((w) => Math.min(...w)));
+        check(n, mx < 9.1 && mn > -9.1 && r.last.K0 > 3, { ...r.last, mx, mn }, r);
     });
     // ---- 状態のある IC: 入力を 1 刻みずつ与えて、出力を読む。clk = 上げ下げする足
     await T('状態のある IC の中身', async (n) => {

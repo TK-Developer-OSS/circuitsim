@@ -11,7 +11,7 @@ There are several engines, because one method cannot cover both a nanosecond edg
 | Engine | File | Used for |
 |---|---|---|
 | Voltage level | `sim/engine.js` | Digital circuits, and CPU boards slowed down to about 1 µs per second or less |
-| Analog (DK method) | `sim/dk.js` | Op-amps, and boards with discrete parts: transistors, 555, relays, diodes, capacitors, 74 / 4000 logic |
+| Analog and discrete parts (sparse matrix) | `sim/dk.js` | Op-amps, and boards with discrete parts: transistors, 555, relays, diodes, capacitors, 74 / 4000 logic |
 | Bus cycle | `sim/proc.js` | Z80 and 8088 boards near real time |
 | Translated AVR code | `sim/mcu.js` | ATmega328P boards near real time |
 | Row based (experimental) | `sim/tensor.js` | Not connected to the app yet |

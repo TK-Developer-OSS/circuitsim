@@ -87,6 +87,14 @@
         </div>
     </div>
 
+    <!-- 準備中の代わりの表示: 計算が本来の速さで動けるようになるまで出し、済んだら消して時刻 0 から始める（startEngine の showWait） -->
+    <div id='warming' role='status' class='pointer-events-none absolute inset-0 z-10 hidden items-center justify-center'>
+        <div class='flex items-center gap-4 rounded-2xl bg-white/90 px-6 py-5 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md'>
+            <span class='size-6 shrink-0 animate-spin rounded-full border-2 border-slate-300 border-t-sky-500'></span>
+            <div><p class='text-base font-semibold text-slate-900'>準備中 <span id='warming-sec' class='font-mono text-sm font-medium text-slate-500'></span></p><p id='warming-text' class='mt-0.5 text-xs text-slate-600'></p></div>
+        </div>
+    </div>
+
     <!-- 時間の操作（右上）: 時刻、停止 / 再生、刻み、スケール -->
     <div id='ui-time' class='absolute top-4 right-4 w-72 [zoom:0.875] select-none rounded-2xl bg-white/80 p-5 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md'>
         <p class='text-[11px] font-semibold uppercase tracking-widest text-slate-500'>時間</p>
@@ -1209,7 +1217,17 @@
 
         // ---------------------------------------------------------------- 準備
         const ui = Object.fromEntries(['timecode', 'time-unit', 'tick-no', 'rate', 'play', 'reset', 'scale-steps', 'scale-slider', 'scale-kind', 'scale-text', 'scale-sub', 'tick', 'link-tick', 'link-row', 'lag-note', 'engine', 'load-error', 'outputs', 'board-status', 'switches', 'board-title', 'board-sub', 'board-note'].map(id => [id, document.getElementById(id)]));
-        function showError(msg) { ui['load-error'].textContent = msg; ui['load-error'].classList.remove('hidden'); }
+        // 準備中の表示。text が空なら消す。0.3 秒より短い準備では出さない（ちらつくため）
+        let waitTimer = 0, waitFrom = 0;
+        function showWait(text) {
+            const box = document.getElementById('warming'), sec = document.getElementById('warming-sec');
+            if (!text) { clearInterval(waitTimer); waitTimer = 0; box.classList.replace('flex', 'hidden'); return; }
+            document.getElementById('warming-text').textContent = text;
+            if (waitTimer) return;
+            waitFrom = performance.now(); sec.textContent = '';
+            waitTimer = setInterval(() => { const s = (performance.now() - waitFrom) / 1000; if (s < 0.3) return; box.classList.replace('hidden', 'flex'); sec.textContent = s >= 1 ? `${Math.floor(s)} 秒` : ''; }, 100);
+        }
+        function showError(msg) { showWait(''); ui['load-error'].textContent = msg; ui['load-error'].classList.remove('hidden'); }
 
         if (!window.KICAD_PCB) {
             showError(BOARD.make ? `基板データ（${BOARD.file}）がありません。${BOARD.make} で作ってください。`
@@ -1484,7 +1502,7 @@
         { const o = new URLSearchParams(location.search).get('once'); if (o !== null) WAVE_OPT.once = o === '1'; }
         const WAVE_MAX_NS = BOARD.waveMaxNs ?? 1;   // 配線を遅延線で解く刻みの上限（基板ごと。既定 1 ns）
         const isCoarse = () => SIM.tickNs > WAVE_MAX_NS;      // それを超える刻みは集中定数で解く
-        let mixedFail = '';         // 個別部品の基板を DK 法の版で動かせなかった理由
+        let mixedFail = '';         // 個別部品の基板を sim/dk.js で動かせなかった理由
         let switching = false;      // エンジンを作り直している間は、新しいバッチを投げない
         let pending = null;         // 投げたバッチの約束（作り直す前に、これが返るのを待つ）
         let carryIc = null;         // 引き継ぐ IC の状態（Z80 のレジスタ、RAM、ラッチなど）
@@ -1503,6 +1521,7 @@
         let procNote = '';          // 手続きの版が使えなかった理由
         async function startEngine() {
             const gen = ++engineGen;
+            showWait('');
             const fresh = latest === null;                      // 電源投入からやり直す（リセットのボタン）。待っている間に届く結果は使わない
             switching = true;
             // 電圧と IC の状態を同じ時点でそろえて引き継ぐ: 飛んでいるバッチが返るのを待ってから、IC の状態を読む
@@ -1564,10 +1583,16 @@
             const coarse = isCoarse();
             let e = null;
             if (engineKind === 'proc') {
+                showWait('回路の計算を組み立てています。初めてのときだけ、10〜20 秒かかります');
                 ui.engine.textContent = '高速版を準備しています（回路を変えた最初の 1 回は、シェーダーの組み立てに 10〜20 秒かかります。2 回目からは使い回されます）';
                 try { e = await SimEngine[hasAvr ? 'createAvr' : 'createProc'](device, SimEngine.flatten(lumped), { ...PROC_OPT, init: procInit }); procNote = ''; }
                 catch (err) { procNote = err.message.replace(/^createProc: ?/, ''); e = null; }
                 CS_MARK('proc:' + (e ? 'ok' : 'no'));
+                // Arduino: プログラムの翻訳（sim/mcu.js）が済むまでは 0.3 倍速しか出ない。その間は計算を始めずに待ち、本来の速さが出るようになってから始める
+                if (e?.tuned && gen === engineGen) {
+                    showWait('スケッチを GPU 用に組み立てています。初めてのときだけ、数秒かかります');
+                    await Promise.race([e.tuned(), new Promise(r => setTimeout(r, 60000))]);
+                }
             }
             if (e) { /* 高速版: procInit があれば、その状態から続ける。無ければ電源投入から */ }
             else if (coarse) {
@@ -1580,16 +1605,16 @@
                 }
                 // 小さな回路は 1 つのワークグループの中で刻みを回す版（fused、結果は同じで 3.5 倍速い）
                 // 修正量の上限は 5 V、反復は 100 回まで（既定の 0.5 V / 30 回では、粗い刻みでスイッチを押したとき収束せず NaN になった）
-                // アナログの基板は DK 法の版（sim/dk.js。非線形の素子のポートだけニュートン法にかける。オーバードライブの基板で 1 刻み 81 → 16 µs）。使えない回路なら集中定数の版
-                if (BOARD.prepare === 'analog' && !mixedFail) e = await SimEngine.createDK(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, probes: scope && BOARD.scope ? scopeProbes : blinkNodes })
+                // アナログと個別部品の基板は sim/dk.js（つながっている所だけの表を消去する版。大きさの上限は無い）。使えない部品のある回路なら集中定数の版
+                if (BOARD.prepare === 'analog' && !mixedFail) e = await SimEngine.createDK(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, probes: scope && BOARD.scope ? scopeProbes : blinkNodes })
                     .catch((err) => { console.warn(err.message); if (BOARD.mixed) mixedFail = err.message; return null; });
                 if (mixedFail && lumped.elements.some(x => x.type === TYPE.CONTACT) || mixedFail && lumped.ics.some(x => x.kind >= PacketSim.IC_KIND.TMR)) throw new Error(`この回路は計算できません: ${mixedFail}`);
-                if (mixedFail && BOARD.mixed) {         // 大きすぎて入らないとき: 論理の基板と同じ集中定数の版で、細かい刻みで解く（遅い）
+                if (mixedFail && BOARD.mixed) {         // 使えない部品があるとき: 論理の基板と同じ集中定数の版で、細かい刻みで解く（遅い）
                     BOARD.mixed = false; BOARD.tickNs = undefined; SIM.solveMaxNs = 100; SIM.tickNs = Math.min(SIM.tickNs, 100);
-                    ui['board-note'].textContent = [`部品が多いので、遅い版で計算している（${mixedFail}）`, BOARD.note].filter(Boolean).join('。');
+                    ui['board-note'].textContent = [`速い版が使えないので、遅い版で計算している（${mixedFail}）`, BOARD.note].filter(Boolean).join('。');
                 }
                 e ??= await SimEngine.create(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, K: mixedFail ? 48 : BOARD.K ?? 16, fused: 'auto', probes: BOARD.scope ? scopeProbes : blinkNodes })
-                    .catch((err) => { throw mixedFail ? new Error(`この回路は大きすぎて計算できません: ${mixedFail}`) : err; });
+                    .catch((err) => { throw mixedFail ? new Error(`この回路は計算できません: ${mixedFail}`) : err; });
                 if (BOARD.prepare === 'analog' && !BOARD.mixed && !mixedFail && !last) await e.settle();      // 電源を入れた直後の充電を飛ばし、直流の動作点から始める
                 scope?.reset(e.dt);
             } else {
@@ -1599,6 +1624,7 @@
             }
             if (gen !== engineGen) { e.destroy(); return; }     // 作っている間に、さらに刻みが変わった
             CS_MARK('engine:' + (e.kind ?? 'wave'));
+            showWait('');
             switching = false;
             if (e.kind !== 'proc') e.coarse = coarse;
             eng = e; owed = 0; owedNs = 0; maxTicks = 16; batchLog.length = 0;
@@ -1738,8 +1764,8 @@
                 resetStat();
                 return;
             }
-            ui.rate.textContent = `${fmtHz(hz)} · ${fmtSpan(got)}/秒` + (got > 0 ? ` = 10^${Math.log10(got / 1e9).toFixed(1)}` : '') + (short ? '（計算の上限）' : '');
-            ui.rate.className = short ? 'text-amber-600' : '';
+            if (!eng) { ui.rate.textContent = '準備中'; } else ui.rate.textContent = `${fmtHz(hz)} · ${fmtSpan(got)}/秒` + (got > 0 ? ` = 10^${Math.log10(got / 1e9).toFixed(1)}` : '') + (short ? '（計算の上限）' : '');
+            ui.rate.className = short && eng ? 'text-amber-600' : '';
             // 伝搬の計算がスケールに追いつかないとき: 連動を外し（エフェクトで知らせる）、追いつくところまで刻みを粗くする。速さを優先する。
             // 2 区間（約 1 秒）続けて遅れたときだけ動く。集中定数になったあとは、時刻をスケールどおりに進めるので、これ以上は粗くしない
             if (stat.warm > 0) stat.warm--;
@@ -1757,7 +1783,7 @@
                     }
                 }
             } else stat.shortN = 0;
-            if (eng) ui.engine.textContent = (procNote && engineKind === 'proc' ? `手続き単位は使えません（${procNote}）· ` : '') + `WebGPU（${adapterName}）· ${eng.coarse ? `集中定数${eng.kind === 'dk' ? '（DK 法）' : ''} ノード ${eng.N}` : `接点 ${eng.N} / 配線 ${eng.W}`} / 部品 ${eng.EP} · 刻み ${fmtSpan(eng.dt)}${eng.coarse && hz > 0 && got > hz * eng.dt * 1.01 ? `（解いたのは ${fmtSpan(hz * eng.dt)}/秒。残りは変化なしとして飛ばす）` : ''}`
+            if (eng) ui.engine.textContent = (procNote && engineKind === 'proc' ? `手続き単位は使えません（${procNote}）· ` : '') + `WebGPU（${adapterName}）· ${eng.coarse ? `集中定数 ノード ${eng.N}` : `接点 ${eng.N} / 配線 ${eng.W}`} / 部品 ${eng.EP} · 刻み ${fmtSpan(eng.dt)}${eng.coarse && hz > 0 && got > hz * eng.dt * 1.01 ? `（解いたのは ${fmtSpan(hz * eng.dt)}/秒。残りは変化なしとして飛ばす）` : ''}`
                 + ` · 計算 ${fmtHz(hz)} · 回路内の時間 ${fmtSpan(got)}/秒`;
             resetStat();
         }

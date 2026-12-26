@@ -45,7 +45,9 @@ CircuitSim is for learning, and for catching mistakes before you order a board. 
 - The time step is 1 to 33 µs, chosen from the resistors and capacitors. Anything faster, such as the switching edge itself, is not shown.
 - A slow oscillator can be a few percent off the value from the formula.
 - Sensors, buzzers and motors are resistors. Sound and rotation are not simulated.
-- About 45 internal nodes fit. Larger boards fall back to the voltage-level engine, or stop with a message.
+- There is no fixed size limit. The work grows roughly in proportion to the board. On an RTX 3060 Ti, 64 copies of a two-transistor blinker (128 transistors, 386 nodes) still run in real time. Larger boards open, but run slower than real time.
+- Long amplifier chains and resistor meshes are the slow case. Three or more high-gain stages may not reach real time.
+- A step that does not settle, such as the instant a multivibrator flips, is continued in the next step.
 
 **Analog boards**
 

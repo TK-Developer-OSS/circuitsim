@@ -62,7 +62,7 @@ Potentiometers appear as sliders, and so do light, temperature and force sensors
 ## Consoles and firmware
 
 - The `tizix` board has a serial console. Wait for the countdown, click the console and type `ls` or `ps`.
-- The `uno` board has a sketch menu and a serial monitor. **.hex を読んで書き込む** loads your own `.hex` file. This has not been tested with files built by the Arduino IDE.
+- The `uno` board has a sketch menu and a serial monitor. **.hex を読んで書き込む** loads your own `.hex` file. This has not been tested with files built by the Arduino IDE. A sketch that is new to your browser takes a few seconds to prepare. **準備中** (preparing) is shown until then, and the board starts from time zero at full speed.
 
 ![tizix running on the Z80 board](images/tizix.jpg)
 

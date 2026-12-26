@@ -24,7 +24,7 @@
         const key = await CircuitSimBoards.openFiles([new File([text], name.replace(/^.*\//, ''))], { reload: false });
         return { stage: 1, empty, key, menu: document.querySelectorAll('#board-menu [data-act]').length };
     }
-    // 2 回目: 推定した設定と、計算（アナログなら DK 法、オシロの振幅）
+    // 2 回目: 推定した設定と、計算（アナログなら sim/dk.js、オシロの振幅）
     const B = BOARD;
     for (let i = 0; i < 40 && !CircuitSimDebug?.engine?.(); i++) await sleep(250);
     const eng = CircuitSimDebug.engine();
@@ -52,7 +52,7 @@
         ok('電源 J1 9 V', B.instruments?.some(x => x.kind === 'dc' && x.at === 'J1' && x.dc === 9 && x.plus === '2' && x.minus === '1'));
         ok('発生器 J2', B.instruments?.some(x => x.kind === 'sine' && x.at === 'J2'));
         ok('オシロ IN と OUT', B.scope?.ch?.join() === 'IN,OUT');
-        ok('DK 法', eng?.kind === 'dk');
+        ok('アナログの版', eng?.kind === 'dk');
     }
     if (/dff_74ls00/.test(name)) ok('出力 Q と QN', out.outputs?.join() === 'Q,QN');
     ok('エンジンがある', !!eng);
