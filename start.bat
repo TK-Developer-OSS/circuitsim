@@ -12,8 +12,9 @@ if not exist "%CHROME%" (
 )
 rem Chat server for the "ask" button. Without Python, only the chat is unavailable.
 set "PY="
-where pyw >nul 2>nul && set "PY=pyw"
-if not defined PY for /d %%d in ("%ProgramFiles%\KiCad\*") do if exist "%%d\bin\pythonw.exe" set "PY=%%d\bin\pythonw.exe"
+for /d %%d in ("%ProgramFiles%\KiCad\*") do if exist "%%d\bin\python.exe" set "PY=%%d\bin\python.exe"
+rem A launcher can point to a removed Python, so run each one once before using it
+for %%p in (python.exe py.exe) do if not defined PY (%%p -I -c "import http.server" >nul 2>nul && set "PY=%%p")
 if defined PY start "" /b "%PY%" -I "%ROOT%kicad_addon\plugins\chat.py" --shared "%ROOT%."
 set "URL=file:///%ROOT:\=/%index.html"
 start "" "%CHROME%" --app="%URL%" --window-size=1680,1050 --user-data-dir="%ROOT%.chrome-profile"
