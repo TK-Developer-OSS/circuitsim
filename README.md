@@ -96,7 +96,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 
 ## Running
 
-- Open `index.html` in Chrome. On Windows, `start.bat` opens it in a dedicated Chrome window.
+- Open `index.html` in Chrome or Edge. On Windows, `start.bat` opens it in a dedicated Chrome (or Edge) window.
 - Open a `.kicad_pcb` or a sample from the file menu, or choose a sample with a URL such as `index.html?board=tizix`.
 
 ## Adding circuits
