@@ -1,0 +1,37 @@
+{
+  "circuitsim": 1,
+  "key": "uno",
+  "order": 7,
+  "board": "uno_r3.kicad_pcb",
+  "web": "uno_r3.kicad_pcb.js",
+  "settings": {
+    "title": "Arduino Uno R3（ATmega328P、16 MHz）",
+    "sub": "ATmega328P + 周りの部品 · uno_r3.kicad_pcb",
+    "note": "USB から電源をもらっている状態。スケッチを選ぶと、書き込んで最初から動く。手元の .hex も読める。右下はシリアルモニタ。RESET で最初からやり直す。キーボード: R = RESET",
+    "toggle": [],
+    "keys": {
+      "RESET": "r"
+    },
+    "outputs": [
+      "SCK",
+      "IO1",
+      "+3.3V"
+    ],
+    "outputLabels": {
+      "SCK": "D13",
+      "IO1": "TX"
+    },
+    "waveMaxNs": 0,
+    "solveMaxNs": 5,
+    "noSkip": true,
+    "groundPlane": true,
+    "K": 32,
+    "prepare": "uno",
+    "scale": 0,
+    "sketch": "Blink",
+    "azimuth": 322,
+    "realWidth": true,
+    "silk": true,
+    "sockets": true
+  }
+}

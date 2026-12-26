@@ -1,0 +1,33 @@
+{
+  "circuitsim": 1,
+  "key": "i8088t",
+  "order": 5,
+  "web": "work/8088/screen/board8088.js",
+  "make": "python -I tools/pcb_wirewrap.py <基板.kicad_pcb> work/8088/screen/board8088.js --drop U10,X2 --move X1.5=CPU_CLK",
+  "data": {
+    "file": "work/8088/tizix/data.js",
+    "var": "I88_DATA",
+    "make": "python -I tools/gen_i88_data.py <bios.bin> <cf.img> work/8088/tizix/data.js"
+  },
+  "settings": {
+    "title": "8088 ボード（tizix の BIOS）",
+    "sub": "8088 + ROM（tizix BIOS）+ RAM + FT245 + CF カード（起動ディスク）",
+    "note": "tizix の BIOS が ROM から起動し、FT245 のコンソールへ起動の文字を出して、CF カードの先頭（MBR）を読んで飛ぶ。CF カードは PC 標準の 1F0h〜1F7h。MBR、stage2 と進んで「stage2: entering kernel」まで出る。カーネルは、このボードに無い割り込みコントローラ（I/O の 21h）を読むので、そこで「浮いている線を読んだ」として止まる。",
+    "toggle": [],
+    "keys": {
+      "SW_Push": "r"
+    },
+    "outputs": [
+      "CPU_RESET",
+      "CPU_ALE",
+      "~{CPU_RD}",
+      "~{CPU_WR}"
+    ],
+    "waveMaxNs": 0,
+    "solveMaxNs": 1,
+    "noSkip": true,
+    "prepare": "i8088",
+    "scale": 0,
+    "azimuth": 322
+  }
+}

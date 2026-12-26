@@ -6,99 +6,21 @@
 <head>
     <meta charset='UTF-8'>
     <title>Three.js FF Circuit Sim</title>
+    <!-- 起動の時刻の印（CS_MARK）。window.CS_T = [[名前, ページを開いてからの ms], …]。内訳は tools/check_startup.js -->
+    <script>window.CS_MARK = (n) => (window.CS_T ??= []).push([n, Math.round(performance.now())]); CS_MARK('head');</script>
     <!-- Tailwind CSS v4（ブラウザ版をローカルに同梱。オフラインでも動く） -->
     <script src='vendor/tailwindcss-browser-4.3.5.js'></script>
-    <!-- 基板データ（.kicad_pcb を tools/pcb2js.py で JS 化したもの）。?board=sr で SR フリップフロップ、既定は D フリップフロップ -->
-    <script>
-        window.BOARDS = {
-            // rom = ROM に入れるプログラム（PacketSim.Z80_PROGRAMS の名前）、scale = 最初のスケール（10 の指数。0 = 実時間）
-            z80: { file: 'z80_led.kicad_pcb.js', title: 'Z80 マイコン（8 MHz、実時間）', sub: 'Z80 + ROM + RAM + 74HC00 / 32 / 573 · z80_led.kicad_pcb',
-                   note: 'ROM のプログラムが LED を 1 個ずつ流す（8 MHz。待ちループを入れてあり、実時間で 1 個ぶんが約 0.1 秒）。RESET を押すと最初からやり直す。キーボード: R = RESET',
-                   toggle: [], keys: { RESET: 'r' }, outputs: ['Q7', 'Q6', 'Q5', 'Q4', 'Q3', 'Q2', 'Q1', 'Q0'], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
-                   // クロックで動き続ける基板: 刻みで解くときに粗くするのは 5 ns まで。追いつかないときも時間は飛ばさない（飛ばすとクロックが抜ける）
-                   solveMaxNs: 5, noSkip: true, rom: 'ledWaveSlow', scale: 0 },
-            z80fast: { file: 'z80_led.kicad_pcb.js', title: 'Z80 マイコン（8 MHz、ゆっくり見る用）', sub: 'Z80 + ROM + RAM + 74HC00 / 32 / 573 · z80_led.kicad_pcb',
-                   note: '同じ基板で、待ちループの無いプログラム（LED 1 個ぶんが回路内の 6.4 µs）。スケールを遅くして、バスの動きを見る用。RESET を押すと最初からやり直す。キーボード: R = RESET',
-                   toggle: [], keys: { RESET: 'r' }, outputs: ['Q7', 'Q6', 'Q5', 'Q4', 'Q3', 'Q2', 'Q1', 'Q0'], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
-                   solveMaxNs: 5, noSkip: true, rom: 'ledWave' },
-            // data = 基板に載せる中身のファイル（ROM と SD カード。window[dataVar] に { rom, sd } を置く。tools/gen_tizix_data.py が作る）
-            tizix: { file: 'z80_tizix.kicad_pcb.js', title: 'Z80 ボード（tizix、8 MHz、実時間）', sub: 'Z80 + ROM + RAM + FT245RL + SD カード · z80_tizix.kicad_pcb',
-                   note: 'tizix（Z80 の小さな Unix 風 OS）が ROM から起動する。コンソールは FT245RL（USB の FIFO）、ディスクは SPI でつないだ SD カード、1 kHz の割り込みでプロセスを切り替える。'
-                       + '起動のカウントダウン（約 8 秒）のあと、シェルのプロンプトが出る。コンソールをクリックするとキー入力がそこへ行く（ls、ps、cat /etc/rc など）。',
-                   toggle: [], keys: { RESET: 'F9' }, outputs: [], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
-                   solveMaxNs: 5, noSkip: true, rom: 'tizix', data: 'z80_tizix.data.js', dataVar: 'TIZIX_DATA', scale: 0 },
-            // 8088 のボード（手で配線するワイヤラッピングの基板）。KiCad の基板を tools/pcb_wirewrap.py で「パッドからパッドへ線を張った」形にしたものを読む。
-            // prepare = 回路に載せる前の手直し（代わりにする部品、ROM とカードの中身。下の PREPARE）。waveMaxNs: 0 = 線の遅延は解かない（精密版の段でも集中定数）。実時間・10 ms・1 ms の段は高速版（手続き単位）、それより遅い段は精密版。8088 は、段をまたぐと電源投入からやり直す
-            i8088: { file: 'work/8088/screen/board8088.js', title: '8088 ボード（ワイヤラッピング、4.9 MHz）', sub: '8088 + ROM + RAM + FT245 + CF カード · KiCad の基板そのまま',
-                   make: 'python -I tools/pcb_wirewrap.py <基板.kicad_pcb> work/8088/screen/board8088.js --drop U10,X2 --move X1.5=CPU_CLK',
-                   note: 'KiCad の配置のまま、ネットごとにパッドからパッドへ線を張った表示（線は裏面。実物のワイヤラッピングと同じつなぎ方）。ROM の確認用プログラムが、FT245 のコンソールへ BOOT と出し、'
-                       + 'CF カード（True IDE、8 ビット）の IDENTIFY を読んで型番とセクタ数を出し、1 セクタを書いて読み戻して OK と出す（回路の中の 12 ms。実時間の段なら一瞬）。r キーか基板のスイッチでリセット。遅い段（1 µs/秒 より遅い所）は精密版で、切り替えると電源投入からやり直す。',
-                   toggle: [], keys: { SW_Push: 'r' }, outputs: ['CPU_RESET', 'CPU_ALE', '~{CPU_RD}', '~{CPU_WR}'], waveMaxNs: 0, solveMaxNs: 1, noSkip: true, prepare: 'i8088', scale: 0,
-                   azimuth: 322 },      // 反対側から見る（KiCad の画面や実機の写真と同じ向き: 8088 が左、CF カードが右）
-            // 同じボードに、tizix の BIOS（ROM）と起動ディスク（CF カード）を載せたもの。中身は tools/gen_i88_data.py が作る（window.I88_DATA = { rom, cf }）
-            i8088t: { title: '8088 ボード（tizix の BIOS）', sub: '8088 + ROM（tizix BIOS）+ RAM + FT245 + CF カード（起動ディスク）',
-                   make: 'python -I tools/pcb_wirewrap.py <基板.kicad_pcb> work/8088/screen/board8088.js --drop U10,X2 --move X1.5=CPU_CLK',
-                   note: 'tizix の BIOS が ROM から起動し、FT245 のコンソールへ起動の文字を出して、CF カードの先頭（MBR）を読んで飛ぶ。'
-                       + 'CF カードは PC 標準の 1F0h〜1F7h。MBR、stage2 と進んで「stage2: entering kernel」まで出る。カーネルは、このボードに無い割り込みコントローラ（I/O の 21h）を読むので、そこで「浮いている線を読んだ」として止まる。',
-                   toggle: [], keys: { SW_Push: 'r' }, outputs: ['CPU_RESET', 'CPU_ALE', '~{CPU_RD}', '~{CPU_WR}'], waveMaxNs: 0, solveMaxNs: 1, noSkip: true, prepare: 'i8088', scale: 0,
-                   azimuth: 322, file: 'work/8088/screen/board8088.js', data: 'work/8088/tizix/data.js', dataVar: 'I88_DATA', dataMake: 'python -I tools/gen_i88_data.py <bios.bin> <cf.img> work/8088/tizix/data.js' },
-            // アナログの基板（オペアンプのオーバードライブ）。電源と発生器は基板に載せず、外からジャックに当てる道具（instruments）。
-            // tickNs = 刻みを固定する（音の帯域なら 2 µs で足りる）。K = 1 つの塊の接点の上限（オペアンプの帰還で、ほぼ全体が 1 つの塊になる）。maxStep = ニュートン法の 1 回の修正の上限 [V]
-            od: { file: 'od_4558.kicad_pcb.js', title: 'オーバードライブ（4558、9 V）', sub: 'TA75558P（4558）+ ダイオードの非対称クリップ · od_4558.kicad_pcb',
-                   note: 'DC ジャックに 9 V の電源、入力のジャックに正弦波の発生器（440 Hz、0.1 V）を当ててある。オペアンプの増幅段の帰還のダイオード（片側 1 本、反対側 2 本）で、上下の形の違う歪みになる。'
-                       + '電源を入れてから、基準の 4.5 V（10 kΩ と 10 µF）が落ち着くまで回路の中で約 0.2 秒かかる。',
-                   toggle: [], keys: {}, outputs: ['IN', 'OD', 'OUT'], waveMaxNs: 0, tickNs: 2000, solveMaxNs: 2000, noSkip: true, K: 32, maxStep: 0.5, prepare: 'analog', scale: -2,
-                   pots: { RV1: 0.6, RV2: 0.7 }, potLabels: { RV1: 'DRIVE', RV2: 'LEVEL' },
-                   // オシロスコープ（ui/scope.js）を出す。ch = 最初に見るネット、vdiv = V/div、ac = 平均を中心にするか、tdiv = 横 1 目盛り [ns]
-                   scope: { ch: ['IN', 'OUT'], vdiv: [0.05, 0.5], ac: [true, true], tdiv: 1e6 },
-                   instruments: [
-                       { ref: 'PSU', kind: 'dc', at: 'J1', plus: '2', minus: '1', dc: 9, r: 0.01, label: '直流電源 9 V' },
-                       { ref: 'SG', kind: 'sine', at: 'J2', plus: 'T', minus: 'S', dc: 0, amp: 0.1, freq: 440, r: 1, label: '発生器 440 Hz 0.1 V' },
-                   ] },
-            // Arduino Uno R3（USB が Type-C の作り直し版。KiCad の基板そのまま）。prepare = USB から 5 V が来ている形に直す（sim/board_uno.js）。
-            // sketch = 書き込んでおくプログラム（SimAvr.SKETCHES の名前）。realWidth = 配線を、基板に書いてある太さで描く
-            uno: { file: 'uno_r3.kicad_pcb.js', title: 'Arduino Uno R3（ATmega328P、16 MHz）', sub: 'ATmega328P + 周りの部品 · uno_r3.kicad_pcb',
-                   note: 'USB から電源をもらっている状態。スケッチを選ぶと、書き込んで最初から動く。手元の .hex も読める。右下はシリアルモニタ。RESET で最初からやり直す。キーボード: R = RESET',
-                   toggle: [], keys: { RESET: 'r' }, outputs: ['SCK', 'IO1', '+3.3V'], outputLabels: { SCK: 'D13', IO1: 'TX' }, waveMaxNs: 0, solveMaxNs: 5, noSkip: true, groundPlane: true, K: 32, prepare: 'uno', scale: 0,
-                   sketch: 'Blink', azimuth: 322, realWidth: true, silk: true, sockets: true },
-            // 同じ Uno に、外付けの LED 4 個（sim/board_uno.js の leds）
-            unoled: { file: 'uno_r3.kicad_pcb.js', title: 'Arduino Uno + LED 4 個（ウェーブ）', sub: 'D11・D10・D9・D6 → 1 kΩ → LED → GND',
-                   note: '外付けの LED 4 個に、PWM で明るさの波を流す。電圧は PWM をならした平均（実時間のとき）。スケッチは選び直せる。手元の .hex も読める。キーボード: R = RESET',
-                   toggle: [], keys: { RESET: 'r' }, outputs: ['MOSI', 'SS', 'IO9', 'IO6'], outputLabels: { MOSI: 'D11', SS: 'D10', IO9: 'D9', IO6: 'D6' }, waveMaxNs: 0, solveMaxNs: 5, noSkip: true, groundPlane: true, K: 32, prepare: 'uno', scale: 0,
-                   sketch: 'Wave', leds: true, azimuth: 322, realWidth: true, silk: true, sockets: true },
-            alu: { file: 'alu_1g.kicad_pcb.js', title: '2 ビット ALU（1 ゲートの IC）', sub: '74LVC1G × 32 · alu_1g.kicad_pcb',
-                   note: 'ボタンはクリックで 0 / 1 を切り替える。命令 S1 S0: 00 = AND、01 = OR、10 = XOR、11 = 足し算。キーボード: 1 = A0、2 = A1、3 = B0、4 = B1、5 = S0、6 = S1、7 = CIN（押すたびに切り替え）',
-                   toggle: ['A0', 'A1', 'B0', 'B1', 'S0', 'S1', 'CIN'], keys: { A0: '1', A1: '2', B0: '3', B1: '4', S0: '5', S1: '6', CIN: '7' }, keyToggle: true,
-                   // supplyR = 電源の内部抵抗 [kΩ]（配線の遅延ありの計算だけ）。パスコンの多い基板で、電源投入のときの LC の振動を止める
-                   outputs: ['Y1', 'Y0', 'COUT'], waveMaxNs: 0.1, groundPlane: true, supplyR: 0.001,
-                   // スイッチの状態から、命令と正しい答えを文にする（画面に出して、LED と見比べられるようにする）
-                   describe: (on) => {
-                       const a = on('A1') * 2 + on('A0'), b = on('B1') * 2 + on('B0'), c = on('CIN'), op = on('S1') * 2 + on('S0');
-                       const y = [a & b, a | b, a ^ b, (a + b + c) & 3][op], co = (a + b + c) >> 2;
-                       return `A = ${a}、B = ${b}、CIN = ${c}、命令 ${['AND', 'OR', 'XOR', 'ADD'][op]} → 正しい答え Y = ${y}（${y >> 1}${y & 1}）、COUT = ${co}`;
-                   } },
-            dff74: { file: 'dff_74ls00.kicad_pcb.js', title: 'D フリップフロップ（74LS00）', sub: '74LS00 × 3 · dff_74ls00.kicad_pcb',
-                   note: 'CLK を押した瞬間に D を取り込む（マスター・スレーブ）。キーボード: D キー = D、C キー = CLK（押している間だけ入る。同時押しできる）。マウス: D はクリックで 0 / 1 を切り替え',
-                   // TTL は立ち上がりが速い（数 ns）ので、配線を遅延線で解くのは 100 ps 刻みまで。1 ns 以上は集中定数で解く。GND はベタ（0 V）として扱う
-                   toggle: ['D'], keys: { D: 'd', CLK: 'c' }, waveMaxNs: 0.1, groundPlane: true },
-            dff: { file: 'dff_2n7000.kicad_pcb.js', title: 'D フリップフロップ（2N7000）', sub: '2N7000 × 13 · dff_2n7000.kicad_pcb',
-                   note: 'CLK を押した瞬間に D を取り込む。キーボード: D キー = D、C キー = CLK（押している間だけ入る。同時押しできる）。マウス: D はクリックで 0 / 1 を切り替え',
-                   vthMismatch: { Q13: 0.05 }, toggle: ['D'], keys: { D: 'd', CLK: 'c' } },
-            sr:  { file: 'ff_2n7000.kicad_pcb.js', title: 'SR フリップフロップ', sub: '2N7000 × 2 · ff_2n7000.kicad_pcb',
-                   note: '押している間だけ入る。キーボード: S キー = SET、R キー = RESET。マウス: Shift + クリックで押したままにする',
-                   vthMismatch: { Q2: 0.05 }, toggle: [], keys: { SET: 's', RESET: 'r' } },
-        };
-        // 回路の選択は sessionStorage に持つ（番地は変えない）。Chrome はページの拡大率（Ctrl + ホイール）を番地ごとに覚えるので、
-        // ?board=… で切り替えると、回路ごとにパネルの大きさが変わってしまう。?board=… は確認用に残してあり、あればそちらを使う
-        window.BOARD_KEY = new URLSearchParams(location.search).get('board') ?? sessionStorage.getItem('circuitsim.board');
-        if (!BOARDS[BOARD_KEY]) BOARD_KEY = 'z80';          // 既定の回路
-        window.BOARD = BOARDS[BOARD_KEY];
-        document.write(`<script src='${BOARD.file}'><\/script>`);
-        if (BOARD.data) document.write(`<script src='${BOARD.data}'><\/script>`);
-    </script>
+    <!-- 基板: サンプル（boards/samples.js）か、「ファイル ▸ 開く」で読んだ KiCad の基板（ui/boards.js。IndexedDB に置いて、読み直してから使う）。
+         サンプルなら、ここで基板データの <script> を書き出す。?board=<サンプルの名前> は確認用に残してある -->
+    <script>CS_MARK('tailwind');</script>
+    <script src='boards/samples.js'></script>
+    <script src='ui/boards.js'></script>
+    <script>CircuitSimBoards.pick();</script>
     <!-- KiCad 読み込みとパケット演算（WebGPU）。file:// で動かすため普通の script で読む -->
+    <script>CS_MARK('board-data');</script>
     <script src='sim/kicad_pcb.js'></script>
     <script src='ui/scope.js'></script>
+    <script src='ui/chat.js'></script>
     <script src='sim/z80.js'></script>
     <script src='sim/i8088.js'></script>
     <script src='sim/board8088.js'></script>
@@ -116,6 +38,17 @@
     </script>
 </head>
 <body class='m-0 overflow-hidden bg-slate-300 font-sans'>
+    <!-- この窓を閉じる（左下。読み込みに失敗した画面でも効くよう、すぐ下の <script> でつなぐ）。左下に出る実行のパネルは、この上に置く（bottom: 3.5rem） -->
+    <button id='close-window' title='この窓を閉じる' style='position:absolute;left:1rem;bottom:1rem;z-index:40' class='rounded-lg bg-white px-3 py-1 text-xs font-semibold text-slate-700 ring-1 ring-slate-900/10 hover:bg-slate-50'>✕ 閉じる</button>
+    <script>
+        document.getElementById('close-window').onclick = () => {
+            window.close();
+            // 普通のタブで、前のページの履歴があるときは、ブラウザーが閉じさせてくれない
+            setTimeout(() => alert('この窓はブラウザーの決まりで閉じられませんでした。Ctrl + W で閉じてください。'), 500);
+        };
+        // 基板について聞くチャット（KiCad のアドオンから開いたときだけ）。基板の読み込みに失敗した画面でも聞けるよう、ここで出す
+        CircuitSimChat.init();
+    </script>
     <!-- 回路の操作（左上）: スイッチと出力 -->
     <div id='ui' class='absolute top-4 left-4 w-64 [zoom:1] select-none rounded-2xl bg-white/80 p-5 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md'>
         <div class='flex items-center gap-2'>
@@ -124,8 +57,8 @@
         </div>
         <h1 id='board-title' class='mt-2 text-lg font-semibold tracking-tight text-slate-900'></h1>
         <p id='board-sub' class='text-xs text-slate-500'></p>
-        <!-- 回路の切り替え（ページを読み直す） -->
-        <select id='board-select' title='回路を切り替える' class='mt-2 w-full rounded-lg bg-white px-2 py-1 text-xs text-slate-700 ring-1 ring-slate-900/10'></select>
+        <!-- ファイルのメニュー（開く、最近開いたもの、サンプル、設定の書き出し。ui/boards.js。選ぶとページを読み直す） -->
+        <div id='board-menu' class='mt-2'></div>
         <p id='load-error' class='hidden mt-2 rounded-lg bg-rose-50 px-2 py-1 text-xs text-rose-600 ring-1 ring-rose-200'></p>
         <!-- スイッチのボタン。基板のスイッチ（SW_*）から作る。押している間だけ入る -->
         <div id='switches' class='mt-4 flex flex-wrap gap-2'></div>
@@ -198,17 +131,28 @@
         </div>
     </div>
 
-    <script type='importmap'>
-        {
-            "imports": {
-                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
-            }
-        }
-    </script>
+    <!-- three.js 0.160.0（MIT。同梱。file:// では ES モジュールのファイルを読めないので、tools/vendor_three.py で <script> 用に包んだもの。window.THREE） -->
+    <script src='vendor/three-0.160.0/three.classic.js'></script>
+    <script src='vendor/three-0.160.0/OrbitControls.classic.js'></script>
     <script type='module'>
-        import * as THREE from 'three';
-        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        const THREE = window.THREE;
+        const { OrbitControls } = window.THREE_ADDONS;
+        CS_MARK('three');
+
+        // ---------------------------------------------------------------- 基板を選ぶ
+        // 開いたファイルなら IndexedDB から読む（設定は基板から推定する）。何も選んでいなければ、メニューだけ出して止まる
+        const HAVE_BOARD = await CircuitSimBoards.resolve();
+        CS_MARK('resolve');
+        const showLoadError = (msg) => { const el = document.getElementById('load-error'); el.textContent = msg; el.classList.remove('hidden'); };
+        await CircuitSimBoards.menu(document.getElementById('board-menu'), showLoadError);
+        if (!HAVE_BOARD) {
+            document.getElementById('board-title').textContent = '基板がありません';
+            document.getElementById('board-note').textContent = '「ファイル ▸ 開く」（Ctrl + O）で、CircuitSim のプロジェクト（.circuitsim）と KiCad の基板（.kicad_pcb）を選ぶか、KiCad のプロジェクトのフォルダーを開く。サンプルも選べる。'
+                + 'ファイルを画面に落としても開ける。プロジェクトのファイルが無い基板は、設定を基板から推定する。';
+            document.title = 'CircuitSim';
+            document.getElementById('ui-time').classList.add('hidden');       // 時間の欄は、基板があるときだけ
+            throw new Error('no board selected');
+        }
 
         // ---------------------------------------------------------------- 設定
         const LINE = PacketSim.DEFAULTS.line;   // 配線の性能（FR-4 片面基板、10 ps で約 1.82 mm）は sim/packet_sim.js の DEFAULTS.line
@@ -249,7 +193,7 @@
             'green-700': 'oklch(52.7% 0.154 150.069)',
             'amber-100': 'oklch(96.2% 0.059 95.617)',
             'amber-200': 'oklch(92.4% 0.12 95.746)',
-            'amber-300': 'oklch(87.9% 0.169 91.605)',
+            'blue-500': '#1e90dc', 'amber-300': 'oklch(87.9% 0.169 91.605)',
             'yellow-300': 'oklch(90.5% 0.182 98.111)',
             'violet-300': 'oklch(81.1% 0.111 293.571)',
             'violet-800': 'oklch(43.2% 0.232 292.759)',
@@ -533,6 +477,34 @@
             return s;
         }
 
+        // コンデンサの値 → 本体の表示。100n → 104、22p → 22、4.7p → 4.7（読めなければ値のまま）
+        function capCode(value) {
+            const pf = PacketSim.parseCap(value);
+            if (!(pf > 0)) return String(value ?? '');
+            if (pf < 100) return String(+pf.toPrecision(2));
+            const e = Math.floor(Math.log10(pf) + 1e-9) - 1;
+            return `${Math.round(pf / 10 ** e)}${e}`;
+        }
+        // 部品の面に文字を書く。c = 部品の Group、w × h = 文字の枠、y = 高さ、z = 面までの距離。既定は表と裏（±z の面）。
+        // top = 上の面だけ（rot = 部品の向き [度]。画面で逆さにならない方へ向ける）、underline = 下線
+        function bodyMark(c, text, w, h, y, z, { top = false, rot = 0, underline = false } = {}) {
+            for (const s of top ? [1] : [1, -1]) {
+                const o = canvasPlane(w, h, (cx, W, H) => {
+                    cx.textAlign = 'center'; cx.textBaseline = 'middle'; cx.fillStyle = '#1e293b';
+                    const font = (px) => { cx.font = `600 ${px}px ui-sans-serif, system-ui, sans-serif`; return cx.measureText(text).width; };
+                    let px = H * 0.8, tw0 = font(px);
+                    if (tw0 > W * 0.96) tw0 = font(px *= W * 0.96 / tw0);
+                    cx.fillText(text, W / 2, H * 0.47);
+                    if (underline) cx.fillRect((W - tw0) / 2, H * 0.47 + px * 0.43, tw0, px * 0.07);
+                });
+                o.material.opacity = 1;
+                o.position.set(0, y, s * z);
+                if (top) o.rotation.set(-Math.PI / 2, 0, Math.cos(THREE.MathUtils.degToRad(rot - (BOARD.azimuth ?? 142))) >= 0 ? 0 : Math.PI);
+                else if (s < 0) o.rotation.y = Math.PI;
+                c.add(o);
+            }
+        }
+
         // 1 ゲートの IC の色（種類ごと。見分けやすさのため）
         const GATE_COLOR = { AND: 'sky-400', NAND: 'indigo-400', OR: 'emerald-400', NOR: 'teal-400', XOR: 'rose-400', NOT: 'amber-400', BUF: 'slate-400' };
         // 表面実装の部品と、コネクタ・ジャック・コンデンサ・水晶の形（箱と円柱の組み合わせ。大きさはフットプリントの名前とパッドの位置から決める）。描いたら true
@@ -571,9 +543,39 @@
                 cyl(0.18, 0.02, mx + Math.sign(p1.x - mx) * (bw / 2 - 0.4), 0.11 + bh, mz + Math.sign(p1.y - mz) * (bd / 2 - 0.4), mat('slate-300'), 12);
             } else if (/^CAP_/.test(lib)) {                 // 表面実装の電解コンデンサ
                 box(6.6, 0.9, 6.6, mx, 0.5, mz, dark); cyl(3.15, 5.2, mx, 3.5, mz, mat('slate-300', { metalness: 0.6, roughness: 0.35 })); cyl(3.0, 0.05, mx, 6.13, mz, mat('slate-200'));
-            } else if (/^Crystal_HC49/.test(lib)) {
-                const m = mat('slate-300', { metalness: 0.6, roughness: 0.35 });
-                box(x1 - x0 + 1.5, 3.4, 4.3, mx, 1.8, mz, m); for (const x of [x0 - 0.75, x1 + 0.75]) cyl(2.15, 3.4, x, 1.8, mz, m);
+            } else if (/^Crystal_HC/.test(lib) && !/SMD|Horizontal/.test(lib) && fp.pads.length >= 2) {      // 金属缶の水晶（HC-49/S の形: 背の低い光沢の缶とつば）。上の面に周波数
+                const m = mat('slate-100', { metalness: 0.45, roughness: 0.22 });
+                const along = Math.abs(x1 - x0) >= Math.abs(z1 - z0), span = Math.hypot(x1 - x0, z1 - z0);
+                const c = new THREE.Group(); c.position.set(mx, 0, mz); if (!along) c.rotation.y = -Math.PI / 2; g.add(c);
+                // 両端が半円の筒を立てる。w = 全長、d = 厚み、b = 上下の角の丸み
+                const can = (w, d, y, h, b) => {
+                    const r = d / 2 - b, l = (w - d) / 2, s = new THREE.Shape();
+                    s.absarc(l, 0, r, -Math.PI / 2, Math.PI / 2, false); s.absarc(-l, 0, r, Math.PI / 2, Math.PI * 1.5, false);
+                    const o = new THREE.Mesh(new THREE.ExtrudeGeometry(s, { depth: h - 2 * b, bevelEnabled: true, bevelThickness: b, bevelSize: b, bevelSegments: 6, curveSegments: 24 }).rotateX(-Math.PI / 2), m);
+                    o.position.y = y + b; c.add(o);
+                };
+                const w = span + 5.3;
+                can(w + 0.85, 4.65, 0.5, 0.45, 0.15); can(w, 3.8, 0.8, 3.2, 0.55);
+                for (const p of fp.pads) cyl(0.22, 0.8, p.x, 0.4, p.y, metal, 10);
+                bodyMark(c, fp.value, w - 3.5, 2, 4.02, 0, { top: true, rot: fp.rot + (along ? 0 : -90) });
+            } else if (/^C_(Disc|Rect)/.test(lib) && fp.pads.length === 2) {               // 積層セラミックコンデンサ（青い樹脂。足は外へ曲げてから下ろす）。両面に下線つきの 3 桁の表示（0.1 µF = 104）
+                const along = Math.abs(x1 - x0) >= Math.abs(z1 - z0), span = Math.hypot(x1 - x0, z1 - z0);
+                const c = new THREE.Group(); c.position.set(mx, 0, mz); if (!along) c.rotation.y = -Math.PI / 2; g.add(c);
+                const D = +(/_[DL]([\d.]+)mm/.exec(lib)?.[1] ?? 5), T = Math.min(3, Math.max(2, +(/_W([\d.]+)mm/.exec(lib)?.[1] ?? 2.5)));
+                const w = Math.min(7, Math.max(4.6, D)), h = w * 0.8, hw = w / 2, k = hw - 0.95, y0 = 2.6;      // k = 足の出る位置（樹脂が足に沿って垂れた所）
+                const s = new THREE.Shape();
+                s.moveTo(-hw, h * 0.55); s.quadraticCurveTo(-hw, h, -hw * 0.5, h); s.lineTo(hw * 0.5, h); s.quadraticCurveTo(hw, h, hw, h * 0.55);
+                s.bezierCurveTo(hw, h * 0.25, k + 0.7, h * 0.2, k + 0.6, 0); s.lineTo(k - 0.6, 0);
+                s.bezierCurveTo(k - 0.7, h * 0.2, k * 0.4, h * 0.22, 0, h * 0.22); s.bezierCurveTo(-k * 0.4, h * 0.22, -k + 0.7, h * 0.2, -k + 0.6, 0);
+                s.lineTo(-k - 0.6, 0); s.bezierCurveTo(-k - 0.7, h * 0.2, -hw, h * 0.25, -hw, h * 0.55);
+                const bt = T * 0.42, body = new THREE.Mesh(new THREE.ExtrudeGeometry(s, { depth: T - 2 * bt, bevelEnabled: true, bevelThickness: bt, bevelSize: 0.45, bevelOffset: -0.45, bevelSegments: 8, curveSegments: 16 }).translate(0, y0, -(T - 2 * bt) / 2),
+                    mat('blue-500', { roughness: 0.25 }));
+                c.add(body);
+                for (const q of [-1, 1]) {
+                    const pts = [[k, y0 + 0.4], [k, y0 - 0.3], [span / 2 + (span / 2 >= k ? 0 : 0.1), 1.3], [span / 2, 0.7], [span / 2, 0]].map(([x, y]) => new THREE.Vector3(q * x, y, 0));
+                    c.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 24, 0.25, 10), metal));
+                }
+                bodyMark(c, capCode(fp.value), w * 0.62, h * 0.42, y0 + h * 0.62, T / 2 + 0.02, { underline: true });
             } else if (/^Resonator_SMD/.test(lib)) {
                 box(3.2, 0.9, 1.3, mx, 0.5, mz, mat('amber-300'));
             } else if (/^USB_C/.test(lib)) {
@@ -619,9 +621,11 @@
                     g.add(leg);
                 }
             } else if (lib.startsWith('R_Axial')) {
+                // 本体はパッド 1 と 2 の真ん中（足の間隔 P7.62、P10.16 などに合わせる）
+                const span = Math.max(...fp.pads.map(p => p.x)), shift = span / 2 - 3.81;
                 const body = new THREE.Mesh(new THREE.CapsuleGeometry(1.2, 4, 8, 24), mat('amber-100'));
                 body.rotation.z = Math.PI / 2;
-                body.position.set(3.81, 1.4, 0);
+                body.position.set(span / 2, 1.4, 0);
                 g.add(body);
                 // 例: 10k = 茶 黒 橙 金、1k = 茶 黒 赤 金
                 const [b1, b2, b3] = resistorBands(fp.value);
@@ -629,15 +633,15 @@
                     const band = new THREE.Mesh(new THREE.CylinderGeometry(1.22, 1.22, 0.45, 24),
                         new THREE.MeshStandardMaterial({ color: c, roughness: 0.6 }));
                     band.rotation.z = Math.PI / 2;
-                    band.position.set(x + 0.2, 1.4, 0);
+                    band.position.set(x + 0.2 + shift, 1.4, 0);
                     g.add(band);
                 });
-                for (const x of [0, 7.62]) {   // リード線
+                for (const x of [0, span]) {   // リード線
                     const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.4, 8), metal());
                     leg.position.set(x, 0.7, 0);
-                    const lead = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.6, 8), metal());
+                    const lead = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 1.6 + shift, 8), metal());
                     lead.rotation.z = Math.PI / 2;
-                    lead.position.set(x === 0 ? 0.6 : 7.02, 1.4, 0);
+                    lead.position.set(x === 0 ? 0.6 + shift / 2 : span - 0.6 - shift / 2, 1.4, 0);
                     g.add(leg, lead);
                 }
             } else if (lib.startsWith('SW_PUSH')) {
@@ -1141,7 +1145,7 @@
         }
 
         // ---------------------------------------------------------------- 準備
-        const ui = Object.fromEntries(['timecode', 'time-unit', 'tick-no', 'rate', 'play', 'reset', 'scale-steps', 'scale-slider', 'scale-kind', 'scale-text', 'scale-sub', 'tick', 'link-tick', 'link-row', 'lag-note', 'engine', 'load-error', 'outputs', 'board-status', 'switches', 'board-select', 'board-title', 'board-sub', 'board-note'].map(id => [id, document.getElementById(id)]));
+        const ui = Object.fromEntries(['timecode', 'time-unit', 'tick-no', 'rate', 'play', 'reset', 'scale-steps', 'scale-slider', 'scale-kind', 'scale-text', 'scale-sub', 'tick', 'link-tick', 'link-row', 'lag-note', 'engine', 'load-error', 'outputs', 'board-status', 'switches', 'board-title', 'board-sub', 'board-note'].map(id => [id, document.getElementById(id)]));
         function showError(msg) { ui['load-error'].textContent = msg; ui['load-error'].classList.remove('hidden'); }
 
         if (!window.KICAD_PCB) {
@@ -1149,7 +1153,7 @@
                 : `基板データ（${BOARD.file}）がありません。python tools/gen_dff.py（74ls00 を付けると 74LS00 版）または tools/gen_pcb.py を実行してください。`);
             throw new Error('no board data');
         }
-        const pcb = KicadPcb.readPcb(window.KICAD_PCB);
+        const pcb = window.CIRCUITSIM_PCB ?? KicadPcb.readPcb(window.KICAD_PCB);      // 開いたファイルは、ネットの名前をそろえたもの（ui/boards.js）
         // 回路に載せる前の手直し（BOARD.prepare）。simPcb = 計算に使う基板（モデルのある部品だけ。絵は pcb のまま全部の部品を描く）
         const PREPARE = {
             // Arduino Uno: 電源のネットの名前、足の無い線の端、代わりにする部品は sim/board_uno.js。絵に使う pcb も同じ名前に直す
@@ -1189,13 +1193,14 @@
             },
         };
         const prepared = BOARD.prepare ? await PREPARE[BOARD.prepare](pcb) : { pcb, info: null };
+        // ファイルから開いた基板: 組み込みの表の sim の決まり（ui/boards.js が fp.simRule に置いた）を、計算に載せる部品にだけ当てる
+        if (BOARD.fromFile && prepared.pcb.footprints.some(f => f.simRule))
+            prepared.pcb = { ...prepared.pcb, footprints: prepared.pcb.footprints.flatMap(f => f.simRule ? PacketSim.simReplace(f, f.simRule, '/VDD', prepared.pcb) : [f]) };
         const simPcb = prepared.pcb;
         const board = buildBoard(pcb, simPcb);
         ui['board-title'].textContent = BOARD.title; ui['board-sub'].textContent = BOARD.sub; ui['board-note'].textContent = BOARD.note;
         document.title = `CircuitSim · ${BOARD.title}`;
-        ui['board-select'].innerHTML = Object.entries(BOARDS).map(([k, b]) => `<option value='${k}'>${b.title}</option>`).join('');
-        ui['board-select'].value = BOARD_KEY;
-        ui['board-select'].onchange = (e) => { sessionStorage.setItem('circuitsim.board', e.target.value); if (location.search) location.search = ''; else location.reload(); };
+        if (BOARD.unsupported?.length) console.warn('計算に入らない部品:', BOARD.unsupported.join(', '));
         const trackWidth = pcb.tracks[0]?.w ?? 0.5;
         VIEW_HEIGHT = 130 * Math.max(1, (pcb.board.x1 - pcb.board.x0) / 100 * 0.8, (pcb.board.y1 - pcb.board.y0) / 100);
         resize();
@@ -1210,20 +1215,77 @@
             if (d.sd) PacketSim.IC_MODELS.SDCARD.image = SimDev.sdImage(await SimDev.inflate(d.sd));
         }
         if (BOARD.rom) PacketSim.IC_MODELS['28C256'].lut = PacketSim.romImage(PacketSim.Z80_PROGRAMS[BOARD.rom]);       // 基板ごとの ROM のプログラム
-        const circuit = PacketSim.buildLineCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.001, chains: true, vthMismatch: BOARD.vthMismatch, groundPlane: BOARD.groundPlane, supplyR: BOARD.supplyR, pots: BOARD.pots });
+        CS_MARK('scene');
+        const circuit = PacketSim.buildLineCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.001, chains: true, vthMismatch: BOARD.vthMismatch, groundPlane: BOARD.groundPlane, supplyR: BOARD.supplyR, pots: BOARD.pots, loosePads: !!BOARD.fromFile });     // loosePads: 手で引いた基板（packet_sim.js の padNode）
         const paths = linePaths(circuit);
         const tracks = buildLineTracks(board.root, circuit, trackWidth);
         // 粗い刻み（1 ns を超える）用の回路: 集中定数（1 ネット = 1 ノード、配線の遅延なし）。どんな刻みでも安定に解ける
         // スイッチは 100 Ω にする: 刻みが µs 単位になると「刻み × 通しやすさ」が容量の 1000 万倍を超え、単精度では解けなくなる（1 Ω で NaN になった）
+        CS_MARK('line-circuit');
         const lumped = PacketSim.buildCircuit(simPcb, { ...PacketSim.DEFAULTS, switchOn: 0.1, vthMismatch: BOARD.vthMismatch, pots: BOARD.pots });
         const lumpedPathList = lumpedPaths(simPcb, lumped);
         const netOf = circuit.nodes.map(n => lumped.nodeIndex[n.net]);          // 伝搬の回路の接点 → 集中定数のノード
         // オシロスコープ（BOARD.scope のある基板）: 集中定数の版に、浮いた接点すべての電圧を毎刻み返させる（probes）。固定の接点（GND）は値のまま
         const scopeNodes = BOARD.scope ? lumped.nodes.map((n, i) => ({ n, i })).filter(({ n }) => !n.hidden && !n.name.includes('~')) : [];
         const scopeFloat = scopeNodes.filter(({ n }) => n.fixed === null);
-        const scope = BOARD.scope ? Scope.create({ nets: scopeFloat.map(({ n }, k) => ({ name: n.name.replace(/^\//, ''), probe: k })),
+        let scope = BOARD.scope ? Scope.create({ nets: scopeFloat.map(({ n }, k) => ({ name: n.name.replace(/^\//, ''), probe: k })),
             fixed: Object.fromEntries(scopeNodes.filter(({ n }) => n.fixed !== null).map(({ n }) => [n.name.replace(/^\//, ''), n.fixed])), defaults: BOARD.scope }) : null;
         const scopeProbes = scopeFloat.map(({ i }) => i);
+        // 速く切り替わる接点の見せ方: 画面の上で FAST_HZ 以上になる切り替わりは、目には点きっぱなしに見えるので、High のまま描く
+        // （バッチの終わりの電圧をそのまま塗ると、たまたま写った値で 10 Hz ほどのちらつきに見える）。
+        // 集中定数の版に接点の電圧を毎刻み返させて、立ち上がりから立ち上がりまでの周期を、解いた時間で測る（1 バッチより長い周期も、バッチをまたいで測れる）
+        const FAST_HZ = 60;              // モニターの 1 秒のコマ数。これより速い点滅は映せない
+        const blinkNodes = BOARD.scope || BOARD.prepare === 'analog' ? [] : lumped.nodes.map((n, i) => ({ n, i })).filter(({ n }) => !n.hidden && n.fixed === null).map(({ i }) => i);
+        if (blinkNodes.length > 48) blinkNodes.length = 0;       // 読み戻しが重くなるので、小さな回路だけ
+        // オシロを当てる: 接点（集中定数のノード k）をチャンネル ch につなぐ。オシロの無い基板では、最初に当てたときに作る（blinkNodes の電圧は毎刻み返ってきている）。
+        // 画面の電圧はおおよその範囲、詳しい波形はオシロ、という分け方
+        let probing = false;             // 今のエンジンが接点の電圧を毎刻み返しているか（高速版と、配線の遅れまで解く版は返さない）
+        const plain = (k) => lumped.nodes[k].name.replace(/^\//, '');
+        const canProbe = (k) => probing && k !== undefined && (lumped.nodes[k].fixed !== null || (BOARD.scope ? scopeProbes : blinkNodes).includes(k));
+        function attachScope(k, ch = 0) {
+            if (!canProbe(k)) return;
+            if (!scope) {
+                scope = Scope.create({ nets: blinkNodes.map((i, p) => ({ name: plain(i), probe: p })), defaults: { ch: ['', ''], ac: [false, false], vdiv: [2, 2] }, closable: true,
+                    fixed: Object.fromEntries(lumped.nodes.filter((n) => !n.hidden && n.fixed !== null).map((n) => [n.name.replace(/^\//, ''), n.fixed])) });
+                scope.reset(eng.dt);
+            }
+            scope.attach(plain(k), ch, latest?.fast?.get(k));
+        }
+        let blink = null;
+        function trackBlink(e, out) {
+            if (blink?.e !== e) blink = { e, avg: null, st: blinkNodes.map(() => ({ high: null, rise: -1, period: 0, top: 0, peak: -Infinity, bottom: 0, dip: Infinity, envMin: Infinity, envMax: -Infinity })) };
+            const t0 = out.tick - out.ticks, fast = new Map();
+            let slowest = 0;
+            blink.st.forEach((b, i) => {
+                const p = out.probe[i];
+                // 揺れの幅（少しずつ縮める包絡）の 4 割と 6 割で、上がりと下がりを見分ける。4.2〜5.0 V のような小さな揺れも拾う。0.1 V より小さい揺れは見ない
+                let pMin = Infinity, pMax = -Infinity;
+                for (let t = 0; t < p.length; t++) { if (p[t] < pMin) pMin = p[t]; if (p[t] > pMax) pMax = p[t]; }
+                const shrink = b.envMax > b.envMin ? 0.02 * (b.envMax - b.envMin) : 0;
+                b.envMin = Math.min(pMin, b.envMin + shrink); b.envMax = Math.max(pMax, b.envMax - shrink);
+                const swing = b.envMax - b.envMin, hi = swing < 0.1 ? Infinity : b.envMin + 0.6 * swing, lo = b.envMin + 0.4 * swing;
+                for (let t = 0; t < p.length; t++) {
+                    const v = p[t];
+                    if (b.high !== true && v > hi) {
+                        if (b.high === false) { if (b.rise >= 0) { b.period = (t0 + t - b.rise) * e.dt; b.top = b.peak; b.bottom = b.dip; } b.rise = t0 + t; b.peak = -Infinity; b.dip = Infinity; }
+                        b.high = true;
+                    } else if (b.high !== false && v < lo) b.high = false;
+                    if (v > b.peak) b.peak = v;
+                    if (v < b.dip) b.dip = v;
+                }
+                // 最後の立ち上がりから 2.5 周期たっても次が来なければ、止まったとみなす
+                if (b.period > 0 && SIM.nsPerSec / b.period >= FAST_HZ && (out.tick - b.rise) * e.dt < 2.5 * b.period) {
+                    fast.set(blinkNodes[i], { v: b.top, min: b.bottom, hz: 1e9 / b.period });
+                    slowest = Math.max(slowest, b.period);
+                }
+            });
+            if (!fast.size) { blink.avg = null; return null; }
+            // 部品の電流（配線の粒、LED）も、バッチの切れ目でふらつかないように、10 周期ぶん以上でならす
+            const span = out.ticks * e.dt, a = Math.min(0.1, span / (10 * slowest));
+            if (!blink.avg) blink.avg = Float32Array.from(out.partAcc, (q) => q / span);
+            else for (let k = 0; k < blink.avg.length; k++) blink.avg[k] += a * (out.partAcc[k] / span - blink.avg[k]);
+            return { fast, partAcc: blink.avg.map((x) => x * span) };
+        }
         // 道具（電源、発生器）とつまみ（可変抵抗）: 値を変えると、回路の素子の値を書き換え（作り直しても残る）、走っているエンジンにも渡す
         {
             const box = document.getElementById('instruments'), rows = [];
@@ -1277,7 +1339,9 @@
             box.className = `flex ${many ? 'flex-col items-center gap-1' : 'items-center justify-between gap-1'} rounded-lg bg-white px-2 py-2 ring-1 ring-slate-900/5`;
             box.innerHTML = `<span class='font-mono text-xs font-medium text-slate-500'>${BOARD.outputLabels?.[name] ?? name}</span><span id='${name.toLowerCase()}-state' class='rounded-full px-2 py-0.5 text-[11px] font-semibold'>—</span>`;
             ui.outputs.append(box);
-            return { name, el: box.lastChild, node: circuit.probeNet(name) };
+            const node = circuit.probeNet(name);
+            box.onclick = (ev) => attachScope(netOf[node], ev.shiftKey ? 1 : 0);
+            return { name, box, el: box.lastChild, node };
         });
         ui.outputs.classList.toggle('grid-cols-3', outputs.length >= 3);
         ui.outputs.classList.toggle('grid-cols-2', outputs.length < 3);
@@ -1432,6 +1496,7 @@
                 ui.engine.textContent = '高速版を準備しています（回路を変えた最初の 1 回は、シェーダーの組み立てに 10〜20 秒かかります。2 回目からは使い回されます）';
                 try { e = await SimEngine[hasAvr ? 'createAvr' : 'createProc'](device, SimEngine.flatten(lumped), { ...PROC_OPT, init: procInit }); procNote = ''; }
                 catch (err) { procNote = err.message.replace(/^createProc: ?/, ''); e = null; }
+                CS_MARK('proc:' + (e ? 'ok' : 'no'));
             }
             if (e) { /* 高速版: procInit があれば、その状態から続ける。無ければ電源投入から */ }
             else if (coarse) {
@@ -1447,7 +1512,7 @@
                 // アナログの基板は DK 法の版（sim/dk.js。非線形の素子のポートだけニュートン法にかける。オーバードライブの基板で 1 刻み 81 → 16 µs）。使えない回路なら集中定数の版
                 if (BOARD.prepare === 'analog') e = await SimEngine.createDK(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, maxStep: BOARD.maxStep ?? 5, maxIt: 100, probes: scopeProbes })
                     .catch((err) => { console.warn(err.message); return null; });
-                e ??= await SimEngine.create(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, K: BOARD.K ?? 16, fused: 'auto', probes: scopeProbes });
+                e ??= await SimEngine.create(device, SimEngine.flatten(lumped), { dt: Math.min(SIM.tickNs, SIM.solveMaxNs), batchCap: 4096, initV, initIc: carryIc, maxStep: BOARD.maxStep ?? 5, maxIt: 100, K: BOARD.K ?? 16, fused: 'auto', probes: scope ? scopeProbes : blinkNodes });
                 if (BOARD.prepare === 'analog' && !last) await e.settle();      // 電源を入れた直後の充電を飛ばし、直流の動作点から始める
                 scope?.reset(e.dt);
             } else {
@@ -1456,6 +1521,7 @@
                 e = await SimEngine.createWave(device, SimEngine.flattenWave(circuit, SIM.tickNs), { dt: SIM.tickNs, batchCap: 4096, wireCharge: true, initIc: carryIc, ...WAVE_OPT, ...keep });
             }
             if (gen !== engineGen) { e.destroy(); return; }     // 作っている間に、さらに刻みが変わった
+            CS_MARK('engine:' + (e.kind ?? 'wave'));
             switching = false;
             if (e.kind !== 'proc') e.coarse = coarse;
             eng = e; owed = 0; owedNs = 0; maxTicks = 16; batchLog.length = 0;
@@ -1472,7 +1538,10 @@
             if (!e.coarse) return { v: out.v, partAcc: out.partAcc, wireI: out.wireQ.map(q => q / spanNs), spanNs, advNs, coarse: false };
             const v = new Float32Array(circuit.nodes.length);
             netOf.forEach((n, k) => { v[k] = n === undefined ? 0 : e.voltage(out, n); });
-            return { v, partAcc: out.partAcc, wireI: null, spanNs, advNs, coarse: true };
+            // show = 描くための電圧（速く切り替わる接点は High のまま）。v は測ったままの値（エンジンを作り直すときの引き継ぎに使う）
+            const b = blinkNodes.length && out.probe?.length === blinkNodes.length ? trackBlink(e, out) : null;
+            const show = b ? v.map((x, k) => b.fast.get(netOf[k])?.v ?? x) : v;
+            return { v, show, fast: b?.fast, partAcc: b?.partAcc ?? out.partAcc, wireI: null, spanNs, advNs, coarse: true };
         }
         // 手続きの版のバッチを投げる: 進めたい時間（owedNs）をそのまま渡す（刻みは無い）。1 回に進める時間は、計算が持ち時間に収まるように増減する。
         // 結果が返ったとき、まだ半コマぶん以上残っていれば、次のコマを待たずにすぐ次を投げる（コマの境目を待つと、その分だけ GPU が休んで、実時間に届かなくなる）
@@ -1540,7 +1609,8 @@
                 if (e.dead) { e.destroy(); return; }
                 if (e !== eng) return;
                 latest = normalize(e, out, advNs ?? out.ticks * e.dt);
-                if (scope && e.coarse && out.probe?.length) scope.push(out.probe, out.ticks);
+                probing = !!(e.coarse && out.probe?.length);
+                if (scope && probing) scope.push(out.probe, out.ticks);
                 simNs += latest.advNs;
                 stat.ticks += out.ticks; stat.ms += out.ms; stat.ns += latest.advNs; meter.gpu += out.ms;
                 // 1 回に投げる刻み数の上限を合わせる。バッチの時間 = 決まった待ち時間（結果の読み戻しなど）+ 刻み数 × 1 刻みの時間。
@@ -1559,7 +1629,8 @@
             }).catch((err) => { if (my === flight) busy = false; if (!recovering) recover(`計算に失敗しました（${err.message}）`); });
             noteLaunch();
         }
-        const fmtHz = (hz) => hz >= 1e6 ? `${(hz / 1e6).toFixed(2)} MHz` : hz >= 1e3 ? `${(hz / 1e3).toFixed(1)} kHz` : `${hz.toFixed(0)} Hz`;
+        const fmtV = (v) => (Math.round(v * 10) / 10 + 0).toFixed(1);          // 0.1 V の近似値（+ 0 は「-0.0」を出さないため）
+        const fmtHz = (hz) => hz >= 999.5e3 ? `${(hz / 1e6).toFixed(2)} MHz` : hz >= 1e3 ? `${(hz / 1e3).toFixed(1)} kHz` : `${hz.toFixed(0)} Hz`;
         const fmtSpan = (ns) => ns >= 1e9 ? `${(ns / 1e9).toFixed(2)} 秒` : ns >= 1e6 ? `${(ns / 1e6).toFixed(2)} ms` : ns >= 1e3 ? `${(ns / 1e3).toFixed(2)} µs` : ns >= 1 ? `${ns.toFixed(1)} ns` : `${(ns * 1000).toFixed(0)} ps`;
         function updateStat(now) {
             const sec = (now - stat.since) / 1000;
@@ -1776,6 +1847,7 @@
             if (!z80Log.el) {
                 const el = z80Log.el = document.createElement('div');
                 el.className = 'absolute bottom-4 left-4 w-[26rem] [zoom:1] rounded-2xl bg-white/80 p-4 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md';
+                el.style.bottom = '3.5rem';      // 左下の「閉じる」の上
                 el.innerHTML = `<div class='mb-1 flex items-baseline justify-between'><span class='text-sm font-semibold text-slate-700'>Z80 実行ログ</span><span data-k='regs' class='font-mono text-xs text-slate-500'></span></div>`
                     + `<pre data-k='body' class='m-0 h-56 overflow-y-auto whitespace-pre font-mono text-xs leading-5 text-slate-800'></pre>`;
                 document.body.appendChild(el);
@@ -1824,6 +1896,7 @@
             if (!i88Log.el) {
                 const el = i88Log.el = document.createElement('div');
                 el.className = 'absolute bottom-4 left-4 w-[26rem] [zoom:1] rounded-2xl bg-white/80 p-4 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md';
+                el.style.bottom = '3.5rem';      // 左下の「閉じる」の上
                 el.innerHTML = `<div class='mb-1 flex items-baseline justify-between'><span class='text-sm font-semibold text-slate-700'>8088 の実行</span><span data-k='regs' class='font-mono text-xs text-slate-500'></span></div>`
                     + `<pre data-k='body' class='m-0 h-56 overflow-y-auto whitespace-pre font-mono text-xs leading-5 text-slate-800'></pre>`;
                 document.body.appendChild(el);
@@ -1855,6 +1928,7 @@
             if (!avrLog.el) {
                 const el = avrLog.el = document.createElement('div');
                 el.className = 'absolute bottom-4 left-4 w-[26rem] [zoom:0.875] rounded-2xl bg-white/80 p-4 shadow-xl shadow-slate-900/10 ring-1 ring-slate-900/5 backdrop-blur-md';
+                el.style.bottom = '3.5rem';      // 左下の「閉じる」の上
                 el.innerHTML = `<div class='mb-1 flex items-baseline justify-between'><span class='text-sm font-semibold text-slate-700'>ATmega328P の実行</span><span data-k='regs' class='font-mono text-xs text-slate-500'></span></div>`
                     + `<pre data-k='body' class='m-0 whitespace-pre font-mono text-xs leading-5 text-slate-800'></pre>`;
                 document.body.appendChild(el);
@@ -1957,10 +2031,10 @@
                 if (!front && !pad.drill) continue;   // 表面実装のランドは表だけ
                 const th = THREE.MathUtils.degToRad(fp.rot), dx = x - pad.ax, dy = y - pad.ay;
                 const lx = dx * Math.cos(th) - dy * Math.sin(th), ly = dx * Math.sin(th) + dy * Math.cos(th);
-                if (Math.abs(lx) <= pad.w / 2 + TOL && Math.abs(ly) <= pad.h / 2 + TOL) return { name: `${fp.ref} の ${pad.num} 番（${netLabel(pad.net)}）`, v: it.v };
+                if (Math.abs(lx) <= pad.w / 2 + TOL && Math.abs(ly) <= pad.h / 2 + TOL) return { name: `${fp.ref} の ${pad.num} 番（${netLabel(pad.net)}）`, v: it.v, net: pad.net };
             }
             for (const it of viaMaterials) {
-                if (Math.hypot(x - it.via.x, y - it.via.y) <= it.via.size / 2 + TOL) return { name: `ビア（${netLabel(it.via.net)}）`, v: it.v };
+                if (Math.hypot(x - it.via.x, y - it.via.y) <= it.via.size / 2 + TOL) return { name: `ビア（${netLabel(it.via.net)}）`, v: it.v, net: it.via.net };
             }
             let best = null, bestD = trackWidth / 2 + TOL;
             for (const l of tracks.links) {
@@ -1968,9 +2042,16 @@
                 const d = distToPolyline(l.e.pts, x, y);
                 if (d <= bestD) { bestD = d; best = l; }
             }
-            if (best) return { name: `${front ? '表' : '裏'}の配線（${netLabel(circuit.nodes[best.e.from]?.net)}）`, v: best.v };
+            if (best) return { name: `${front ? '表' : '裏'}の配線（${netLabel(circuit.nodes[best.e.from]?.net)}）`, v: best.v, net: circuit.nodes[best.e.from]?.net };
             return null;
         }
+        // クリック（ドラッグで視点を動かしたときは除く）した足・ビア・配線に、オシロを当てる
+        let hoverNow = null, downAt = null;
+        renderer.domElement.addEventListener('pointerdown', (ev) => { downAt = ev.button === 0 ? { x: ev.clientX, y: ev.clientY } : null; });
+        renderer.domElement.addEventListener('pointerup', (ev) => {
+            if (downAt && hoverNow && Math.hypot(ev.clientX - downAt.x, ev.clientY - downAt.y) < 4) attachScope(lumped.nodeIndex[hoverNow.net], ev.shiftKey ? 1 : 0);
+            downAt = null;
+        });
         function updateHover() {
             let hit = null;
             if (hoverMouse.on) {
@@ -1984,9 +2065,11 @@
                     if (hit) break;
                 }
             }
+            hoverNow = hit;
             hoverTip.classList.toggle('hidden', !hit || hit.v === undefined);
             if (hit && hit.v !== undefined) {
-                hoverTip.textContent = `${hit.name}  ${hit.v.toFixed(2)} V`;
+                const k = lumped.nodeIndex[hit.net], f = latest?.fast?.get(k);
+                hoverTip.textContent = `${hit.name}  ${f ? `approx. ${fmtV(f.min)}V〜${fmtV(f.v)}V, ${fmtHz(f.hz)}` : `${hit.v.toFixed(2)} V`}${canProbe(k) ? ' · クリックでオシロ' : ''}`;
                 hoverTip.style.left = `${hoverMouse.x + 14}px`;
                 hoverTip.style.top = `${hoverMouse.y + 14}px`;
             }
@@ -2001,7 +2084,7 @@
             });
             if (!latest) return;
             const c = circuit, out = latest, spanNs = latest.spanNs;
-            const volt = (k) => k === undefined ? 0 : out.v[k];
+            const volt = (k) => k === undefined ? 0 : (out.show ?? out.v)[k];
 
             // 色 = 電圧（0 V スカイ 〜 VDD ローズ）。配線 1 本は両端の平均の色
             // 塗った電圧は .v に残す（カーソルを乗せたときの電圧の表示に使う）
@@ -2038,7 +2121,15 @@
             if (glowInst) { glowInst.count = nGlow; glowInst.instanceMatrix.needsUpdate = true; glowInst.material.opacity = 0.8 * pulse; }
             if (winInst) { winInst.visible = show !== 'glow'; if (winDirty) winInst.instanceColor.needsUpdate = true; }
             const badge = (el, v) => { el.className = v > vdd / 2 ? BADGE.high : BADGE.low; el.textContent = `${v.toFixed(2)} V`; };
-            for (const o of outputs) badge(o.el, volt(o.node));
+            for (const o of outputs) {
+                badge(o.el, volt(o.node));
+                const f = out.fast?.get(netOf[o.node]);
+                o.box.style.gridColumn = f ? '1 / -1' : '';          // 範囲の表示は長いので、1 行を全部使う
+                if (f) o.el.textContent = `approx. ${fmtV(f.min)}V〜${fmtV(f.v)}V`;          // 速く切り替わる出力は、1 周期の下限と上限（周波数はマウスを載せると出る）
+                const can = canProbe(netOf[o.node]);
+                o.box.title = [f ? `approx. ${fmtHz(f.hz)}` : '', can ? 'クリックでオシロを当てる（Shift + クリックで CH2）' : ''].filter(Boolean).join('\n');
+                o.box.style.cursor = can ? 'pointer' : '';
+            }
 
             // LED（最後のバッチの間に流れた平均の電流で光らせる）
             c.elements.forEach((e, k) => {
@@ -2087,6 +2178,8 @@
         function animate(now) {
             requestAnimationFrame(animate);
             const c0 = performance.now();
+            if (!animate.marked) { animate.marked = 1; CS_MARK('first-frame'); }
+            if (animate.marked === 1 && simNs > 0) { animate.marked = 2; CS_MARK('first-sim:' + (eng?.kind ?? 'wave')); }
             const gap = (now - last) / 1000, dtSec = Math.min(0.1, gap);
             last = now;
             stat.gap = Math.max(stat.gap, gap);
@@ -2111,6 +2204,16 @@
         }
         let drawSkip = 0, drawSkipped = 0;       // 続けて間引いたコマの数、間引いたコマの合計
         // 計測用: ?nodraw で 3D の描画を止める（計算の速さが描画にどれだけ引っ張られているかを見る）。描画の呼び出し数は CircuitSimDebug.draw() で読める
+        // チャット（ui/chat.js）が質問に付ける、今の画面の状態
+        window.CircuitSimState = () => {
+            const out = latest, nets = {}, r2 = (x) => Math.round(x * 100) / 100;
+            circuit.nodes.forEach((n, i) => {
+                const f = out?.fast?.get(netOf[i]);
+                if (Object.keys(nets).length < 300 && out) nets[netLabel(n.net)] ??= f ? { approxRange: `${fmtV(f.min)}V〜${fmtV(f.v)}V`, hz: Math.round(f.hz) } : r2((out.show ?? out.v)[i]);
+            });
+            return { playing, scale: ui['scale-text'].textContent.trim(), speed: ui['scale-kind'].textContent, simulatedNs: Math.round(simNs), note: BOARD.note ?? '', error: ui['load-error'].textContent.trim(),
+                wiredBySim: window.CIRCUITSIM_WIRED ?? [], heldSwitches: [...held], scope: scope && scope.el.style.display !== 'none' ? scope.el.querySelector('[data-k=meas]').innerText : null, volts: nets };
+        };
         window.CircuitSimDebug = { meters: () => meter.last, scene: () => scene, lumped: () => lumped, scope: () => scope, batch: () => ({ maxTicks, log: batchLog.slice(-8), owedNs }), draw: () => ({ calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, skipped: drawSkipped }), faults, engine: () => eng, latest: () => latest, simNs: () => simNs, scale: () => scaleX, term, type: (text) => { for (const ch of text) term.pend.push(ch.charCodeAt(0)); }, setScale: (x) => setScale(x), handNote: () => handNote, partIndex, leds: () => Object.fromEntries(Object.entries(ledMaterials).map(([k, m]) => [k, +m.emissiveIntensity.toFixed(2)])) };
 
         ui.play.onclick = () => { playing = !playing; ui.play.textContent = playing ? '停止' : '再生'; };
@@ -2197,9 +2300,10 @@
             sw.btn.classList.toggle(SW_ON[0], on); sw.btn.classList.toggle(SW_ON[1], on); sw.btn.classList.toggle(SW_ON[2], on);
             sw.btn.textContent = (sw.toggle ? `${sw.label} = ${on ? 1 : 0}` : sw.label) + `  [${sw.key.toUpperCase()}]`;
             applyInputs();
-            if (BOARD.describe) {           // 回路が決める「今の入力と正しい答え」の文
+            const describe = typeof BOARD.describe === 'function' ? BOARD.describe : CircuitSimBoards.DESCRIBE[BOARD.describe];     // 設定には名前で書く（ui/boards.js の DESCRIBE）
+            if (describe) {           // 回路が決める「今の入力と正しい答え」の文
                 const isOn = (label) => swButtons.some(b => b.label === label && held.has(b.ref)) ? 1 : 0;
-                ui['board-status'].textContent = BOARD.describe(isOn);
+                ui['board-status'].textContent = describe(isOn);
                 ui['board-status'].classList.remove('hidden');
             }
         };
@@ -2244,11 +2348,13 @@
         addEventListener('blur', () => swButtons.forEach(sw => { if (!sw.latched) setSwitch(sw, false); }));   // ウインドウを離れたら、押しっぱなしにしない
 
         // 描画は計算の準備を待たずに始める
+        CS_MARK('ui');
         requestAnimationFrame(animate);
         // GPU につなぐ。接続が切れたら（別のアプリが全画面で GPU を取り直したときなど）、つなぎ直して電圧を引き継いで続ける
         async function initGpu() {
             const g = await SimEngine.initDevice();
             device = g.device;
+            CS_MARK('gpu');
             adapterName = `${g.adapterInfo?.vendor ?? '?'} ${g.adapterInfo?.architecture ?? ''}`.trim();
             g.device.lost.then((info) => { if (device === g.device) recover(`GPU の接続が切れました（${info.message || info.reason}）`); });
         }

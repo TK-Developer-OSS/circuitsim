@@ -1,0 +1,28 @@
+{
+  "circuitsim": 1,
+  "key": "tizix",
+  "order": 3,
+  "board": "z80_tizix.kicad_pcb",
+  "web": "z80_tizix.kicad_pcb.js",
+  "data": {
+    "file": "z80_tizix.data.js",
+    "var": "TIZIX_DATA"
+  },
+  "settings": {
+    "title": "Z80 ボード（tizix、8 MHz、実時間）",
+    "sub": "Z80 + ROM + RAM + FT245RL + SD カード · z80_tizix.kicad_pcb",
+    "note": "tizix（Z80 の小さな Unix 風 OS）が ROM から起動する。コンソールは FT245RL（USB の FIFO）、ディスクは SPI でつないだ SD カード、1 kHz の割り込みでプロセスを切り替える。起動のカウントダウン（約 8 秒）のあと、シェルのプロンプトが出る。コンソールをクリックするとキー入力がそこへ行く（ls、ps、cat /etc/rc など）。",
+    "toggle": [],
+    "keys": {
+      "RESET": "F9"
+    },
+    "outputs": [],
+    "waveMaxNs": 0.1,
+    "groundPlane": true,
+    "supplyR": 0.001,
+    "solveMaxNs": 5,
+    "noSkip": true,
+    "rom": "tizix",
+    "scale": 0
+  }
+}

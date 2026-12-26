@@ -1,0 +1,41 @@
+{
+  "circuitsim": 1,
+  "key": "unoled",
+  "order": 8,
+  "board": "uno_r3.kicad_pcb",
+  "web": "uno_r3.kicad_pcb.js",
+  "settings": {
+    "title": "Arduino Uno + LED 4 個（ウェーブ）",
+    "sub": "D11・D10・D9・D6 → 1 kΩ → LED → GND",
+    "note": "外付けの LED 4 個に、PWM で明るさの波を流す。電圧は PWM をならした平均（実時間のとき）。スケッチは選び直せる。手元の .hex も読める。キーボード: R = RESET",
+    "toggle": [],
+    "keys": {
+      "RESET": "r"
+    },
+    "outputs": [
+      "MOSI",
+      "SS",
+      "IO9",
+      "IO6"
+    ],
+    "outputLabels": {
+      "MOSI": "D11",
+      "SS": "D10",
+      "IO9": "D9",
+      "IO6": "D6"
+    },
+    "waveMaxNs": 0,
+    "solveMaxNs": 5,
+    "noSkip": true,
+    "groundPlane": true,
+    "K": 32,
+    "prepare": "uno",
+    "scale": 0,
+    "sketch": "Wave",
+    "leds": true,
+    "azimuth": 322,
+    "realWidth": true,
+    "silk": true,
+    "sockets": true
+  }
+}

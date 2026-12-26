@@ -172,6 +172,38 @@ fn icLatch(X: u32, lutStart: u32, inb: u32, first: bool) -> vec2<u32> {
     var qv = icState[X];
     if (first && (qv & 0x80000000u) == 0u) { qv = 0u; }      // 最上位ビット = 引き継いだ値（消さない）
     qv &= 0xffu;
+    // 74HC74（D フリップフロップ × 2。/CLR と /PRE は非同期。両方 Low の間は Q と /Q の両方が High）
+    //   入力 bit 4k + 0 = D、1 = CLK、2 = /CLR、3 = /PRE（k = 0, 1）。出力 bit 2k = Q、2k + 1 = /Q。状態 = Q の 2 ビット、2 語目 = 前の CLK
+    if (variant == 3u) {
+        var qn = qv & 3u; var o = 0u;
+        let pv = icState[X + 1u];
+        for (var k = 0u; k < 2u; k++) {
+            let b = inb >> (4u * k);
+            var q = (qn >> k) & 1u; var both = false;
+            if (((b >> 2u) & 1u) == 0u && ((b >> 3u) & 1u) == 0u) { both = true; q = 1u; }
+            else if (((b >> 2u) & 1u) == 0u) { q = 0u; }
+            else if (((b >> 3u) & 1u) == 0u) { q = 1u; }
+            else if (((b >> 1u) & 1u) == 1u && ((pv >> k) & 1u) == 0u && !first) { q = b & 1u; }
+            qn = (qn & ~(1u << k)) | (q << k);
+            o |= select(q | ((1u - q) << 1u), 3u, both) << (2u * k);
+        }
+        icState[X + 1u] = ((inb >> 1u) & 1u) | (((inb >> 5u) & 1u) << 1u);
+        icState[X] = qn;
+        return vec2<u32>(o, 0xffu);
+    }
+    // 74LS161（4 ビットの同期カウンター。/CLR は非同期）: 入力 bit 0〜3 = A〜D、4 = CLK、5 = /CLR、6 = /LOAD、7 = ENP、8 = ENT。出力 bit 0〜3 = QA〜QD、4 = RCO
+    if (variant == 4u) {
+        var q = qv & 15u;
+        let clk = (inb >> 4u) & 1u; let ent = (inb >> 8u) & 1u;
+        if (((inb >> 5u) & 1u) == 0u) { q = 0u; }
+        else if (clk == 1u && (icState[X + 1u] & 1u) == 0u && !first) {
+            if (((inb >> 6u) & 1u) == 0u) { q = inb & 15u; }
+            else if (((inb >> 7u) & 1u) == 1u && ent == 1u) { q = (q + 1u) & 15u; }
+        }
+        icState[X + 1u] = clk;
+        icState[X] = q;
+        return vec2<u32>(q | select(0u, 16u, ent == 1u && q == 15u), 0xffu);
+    }
     let le = (inb >> 8u) & 1u;
     if (variant == 2u) { qv = inb & 0xffu; }
     else if (variant == 1u) {

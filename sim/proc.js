@@ -89,6 +89,7 @@
             const mis = ((i * 5) % 7 - 3) * 0.015;      // createLogic と同じ（IC ごとのばらつき）
             const ic = { i, kind, par, X: def[par + 19], lut: def[8 * i + 2], mask: def[par + 20], ins: new Map(), outs: new Map(), variant: kind === 1 ? def[def[8 * i + 2]] : 0,
                 tpd: defF[par] * (1 + mis) + defF[par + 1] * 0.5, rOut: 0.5 * (1 / defF[par + 4] + 1 / defF[par + 6]), half: defF[par + 21] };
+            if (kind === 1 && ic.variant >= 3) throw new Error('createProc: フリップフロップとカウンター（74HC74、74LS161）のある回路は未対応です');
             for (let p = 0; p < def[8 * i + 1]; p++) {
                 const o = def[8 * i] + 4 * p, node = def[o], role = def[o + 1], bit = def[o + 2];
                 if (role === 0 || role === 4) {

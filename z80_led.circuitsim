@@ -1,0 +1,33 @@
+{
+  "circuitsim": 1,
+  "key": "z80",
+  "order": 1,
+  "board": "z80_led.kicad_pcb",
+  "web": "z80_led.kicad_pcb.js",
+  "settings": {
+    "title": "Z80 マイコン（8 MHz、実時間）",
+    "sub": "Z80 + ROM + RAM + 74HC00 / 32 / 573 · z80_led.kicad_pcb",
+    "note": "ROM のプログラムが LED を 1 個ずつ流す（8 MHz。待ちループを入れてあり、実時間で 1 個ぶんが約 0.1 秒）。RESET を押すと最初からやり直す。キーボード: R = RESET",
+    "toggle": [],
+    "keys": {
+      "RESET": "r"
+    },
+    "outputs": [
+      "Q7",
+      "Q6",
+      "Q5",
+      "Q4",
+      "Q3",
+      "Q2",
+      "Q1",
+      "Q0"
+    ],
+    "waveMaxNs": 0.1,
+    "groundPlane": true,
+    "supplyR": 0.001,
+    "solveMaxNs": 5,
+    "noSkip": true,
+    "rom": "ledWaveSlow",
+    "scale": 0
+  }
+}

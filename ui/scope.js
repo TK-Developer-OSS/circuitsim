@@ -4,20 +4,21 @@
 // それを接点ごとの輪（RING 刻みぶん）にためて、2 つのチャンネルを描く。
 //   const scope = Scope.create({ nets: [{ name, probe }], fixed: { 名前: 電圧 }, defaults: { ch: [...], vdiv: [...], tdiv, ac: [...] } });
 //   scope.reset(dtNs)            エンジンを作り直したとき（刻みが変わると、ためた波形は捨てる）
+//   scope.attach(名前, ch, range) チャンネルを接点につなぐ。range = { min, v（上限）, hz } があれば、縦と横の目盛りも合わせる
 //   scope.push(out.probe, n)     バッチの結果（probe の並びは nets の probe の順）
 // 描くのは requestAnimationFrame（新しいデータが来たときだけ）。トリガーは CH1 の立ち上がり（レベルは長い窓の平均、または 0 V。ヒステリシスつき、刻みの間を補う）。
 (function scopeFactory(global) {
     'use strict';
     const RING = 131072;
-    const TDIV = [1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6, 2e6, 5e6, 1e7];          // [ns]
+    const TDIV = [10, 20, 50, 100, 200, 500, 1e3, 2e3, 5e3, 1e4, 2e4, 5e4, 1e5, 2e5, 5e5, 1e6, 2e6, 5e6, 1e7];          // [ns]
     const VDIV = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5];                                  // [V]
     const COLOR = ['#fbbf24', '#38bdf8'];                                                     // CH1 = 黄、CH2 = 水色（実物のオシロの慣習）
     const NX = 10, NY = 8;
     const fmtT = (ns) => ns >= 1e6 ? `${+(ns / 1e6).toPrecision(3)} ms` : ns >= 1e3 ? `${+(ns / 1e3).toPrecision(3)} µs` : `${+ns.toPrecision(3)} ns`;
     const fmtV = (v) => Math.abs(v) >= 1 ? `${+v.toFixed(2)} V` : `${+(v * 1000).toFixed(Math.abs(v) >= 0.1 ? 0 : 1)} mV`;
-    const fmtF = (hz) => hz >= 1e3 ? `${+(hz / 1e3).toPrecision(3)} kHz` : `${+hz.toPrecision(3)} Hz`;
+    const fmtF = (hz) => hz >= 999.5e3 ? `${+(hz / 1e6).toPrecision(3)} MHz` : hz >= 1e3 ? `${+(hz / 1e3).toPrecision(3)} kHz` : `${+hz.toPrecision(3)} Hz`;
 
-    function create({ nets, fixed = {}, defaults = {} }) {
+    function create({ nets, fixed = {}, defaults = {}, closable = false }) {
         const ring = nets.map(() => new Float32Array(RING));
         let w = 0, dt = 1, dirty = true, last = null;
         const st = {
@@ -38,9 +39,10 @@
         el.innerHTML = `<div class='mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-300'>`
             + `<span class='text-sm font-semibold text-slate-200'>オシロスコープ</span>${chRow(0)}${chRow(1)}`
             + `<span class='flex items-center gap-1'>${sel('t', TDIV.map(t => [t, `${fmtT(t)}/div`]), st.tdiv)}`
-            + `<button data-k='run' class='rounded bg-slate-700 px-2 py-0.5 text-[11px] text-slate-100 hover:bg-slate-600'>停止</button></span></div>`
+            + `<button data-k='run' class='rounded bg-slate-700 px-2 py-0.5 text-[11px] text-slate-100 hover:bg-slate-600'>停止</button>${closable ? `<button data-k='close' title='オシロを外す' class='rounded bg-slate-700 px-2 py-0.5 text-[11px] text-slate-100 hover:bg-slate-600'>✕</button>` : ''}</span></div>`
             + `<canvas data-k='cv' class='block rounded-lg bg-slate-950'></canvas>`
             + `<div data-k='meas' class='mt-1 flex justify-between font-mono text-[10px] text-slate-400'></div>`;
+        el.style.width = '664px';                             // 波形の幅 640 + 余白。長いネットの名前で板だけ横に広がらないように
         document.body.appendChild(el);
         const cv = el.querySelector('[data-k=cv]'), meas = el.querySelector('[data-k=meas]');
         const W = 640, H = 256, dpr = global.devicePixelRatio || 1;
@@ -56,6 +58,7 @@
             dirty = true;
         });
         el.querySelector('[data-k=run]').onclick = (e) => { st.run = !st.run; e.target.textContent = st.run ? '停止' : '再開'; dirty = true; };
+        if (closable) el.querySelector('[data-k=close]').onclick = () => { el.style.display = 'none'; w = 0; };
         for (const s of el.querySelectorAll('select')) s.addEventListener('keydown', (e) => e.stopPropagation());     // 画面のキー操作（スイッチ）に取られないように
 
         const index = new Map(nets.map((n, i) => [n.name, i]));
@@ -99,7 +102,9 @@
             // トリガー: CH1 の立ち上がり。ヒステリシス（振れ幅の 5 %）つきで、刻みの間を直線で補って端数の時刻まで出す（刻みの粗い時間軸で 1 刻みぶん跳ねないように）
             let tc = w - n / 2;                                       // 画面の真ん中に来る時刻（端数あり）
             if (rd[0] && have > n) {
-                const f = rd[0], lv = st.ac[0] ? ls[0].m : 0, h = 0.05 * (ls[0].hi - ls[0].lo);
+                const f = rd[0], h = 0.05 * (ls[0].hi - ls[0].lo);
+                // DC で 0 V を横切らない信号（0〜5 V のロジックなど）は、平均の高さでトリガーする
+                const lv = st.ac[0] || ls[0].lo > -2 * h || ls[0].hi < 2 * h ? ls[0].m : 0;
                 let armed = false, found = -1;
                 for (let t = w - have + 1; t <= w - Math.ceil(n / 2); t++) {
                     const v = f(t);
@@ -144,7 +149,7 @@
                 let first = -1, lastX = -1, cnt = 0;
                 for (let t = t0 + 1; t < t0 + n && t < w; t++) if (f(t - 1) < m && f(t) >= m) { if (first < 0) first = t; lastX = t; cnt++; }
                 const hz = cnt >= 2 && hi - lo > 1e-3 ? (cnt - 1) / ((lastX - first) * dt * 1e-9) : 0;
-                text.push(`<span style='color:${COLOR[c]}'>CH${c + 1} ${st.ch[c]}: ${fmtV(st.vdiv[c])}/div · Vpp ${fmtV(hi - lo)} · 平均 ${fmtV(mw)}${hz ? ` · ${fmtF(hz)}` : ''}</span>`);
+                text.push(`<span style='color:${COLOR[c]}'>CH${c + 1} ${st.ch[c]}: ${fmtV(st.vdiv[c])}/div · ${st.ac[c] ? `Vpp ${fmtV(hi - lo)}` : `${(Math.round(lo * 10) / 10 + 0).toFixed(1)}V〜${hi.toFixed(1)}V`} · 平均 ${fmtV(mw)}${hz ? ` · ${fmtF(hz)}` : ''}</span>`);
             }
             text.push(`<span>${fmtT(st.tdiv)}/div${have < span ? `（データ ${fmtT(have * dt)} ぶん）` : ''}</span>`);
             meas.innerHTML = text.join('');
@@ -154,8 +159,20 @@
         return {
             el,
             reset(dtNs) { dt = dtNs; w = 0; dirty = true; },
+            attach(name, ch, range) {
+                const put = (k, v) => { el.querySelector(`[data-k=${k}]`).value = String(v); };
+                st.ch[ch] = name; put(`ch${ch}`, name);
+                if (range) {
+                    const swing = range.v - range.min, top = Math.max(Math.abs(range.v), Math.abs(range.min));
+                    st.ac[ch] = swing < 0.3 * top;                // 高い所で小さく揺れる信号は、揺れだけを大きく見せる
+                    st.vdiv[ch] = VDIV.find(v => (st.ac[ch] ? swing / 2 : top) <= 3.3 * v) ?? VDIV[VDIV.length - 1];
+                    put(`a${ch}`, st.ac[ch] ? '1' : '0'); put(`v${ch}`, st.vdiv[ch]);
+                    if (ch === 0) { st.tdiv = TDIV.find(t => t * NX >= 3e9 / range.hz) ?? TDIV[TDIV.length - 1]; put('t', st.tdiv); }
+                }
+                el.style.display = ''; dirty = true;
+            },
             push(probe, n) {
-                if (!st.run || !probe) return;
+                if (!st.run || !probe || el.style.display === 'none') return;
                 for (let i = 0; i < ring.length; i++) {
                     const src = probe[i], r = ring[i];
                     for (let k = 0; k < n; k++) r[(w + k) & (RING - 1)] = src[k];

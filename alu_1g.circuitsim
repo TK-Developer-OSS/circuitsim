@@ -1,0 +1,40 @@
+{
+  "circuitsim": 1,
+  "key": "alu",
+  "order": 9,
+  "board": "alu_1g.kicad_pcb",
+  "web": "alu_1g.kicad_pcb.js",
+  "settings": {
+    "title": "2 ビット ALU（1 ゲートの IC）",
+    "sub": "74LVC1G × 32 · alu_1g.kicad_pcb",
+    "note": "ボタンはクリックで 0 / 1 を切り替える。命令 S1 S0: 00 = AND、01 = OR、10 = XOR、11 = 足し算。キーボード: 1 = A0、2 = A1、3 = B0、4 = B1、5 = S0、6 = S1、7 = CIN（押すたびに切り替え）",
+    "toggle": [
+      "A0",
+      "A1",
+      "B0",
+      "B1",
+      "S0",
+      "S1",
+      "CIN"
+    ],
+    "keys": {
+      "A0": "1",
+      "A1": "2",
+      "B0": "3",
+      "B1": "4",
+      "S0": "5",
+      "S1": "6",
+      "CIN": "7"
+    },
+    "keyToggle": true,
+    "outputs": [
+      "Y1",
+      "Y0",
+      "COUT"
+    ],
+    "waveMaxNs": 0.1,
+    "groundPlane": true,
+    "supplyR": 0.001,
+    "describe": "alu2bit"
+  }
+}

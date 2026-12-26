@@ -1,0 +1,28 @@
+{
+  "circuitsim": 1,
+  "key": "i8088",
+  "order": 4,
+  "web": "work/8088/screen/board8088.js",
+  "make": "python -I tools/pcb_wirewrap.py <基板.kicad_pcb> work/8088/screen/board8088.js --drop U10,X2 --move X1.5=CPU_CLK",
+  "settings": {
+    "title": "8088 ボード（ワイヤラッピング、4.9 MHz）",
+    "sub": "8088 + ROM + RAM + FT245 + CF カード · KiCad の基板そのまま",
+    "note": "KiCad の配置のまま、ネットごとにパッドからパッドへ線を張った表示（線は裏面。実物のワイヤラッピングと同じつなぎ方）。ROM の確認用プログラムが、FT245 のコンソールへ BOOT と出し、CF カード（True IDE、8 ビット）の IDENTIFY を読んで型番とセクタ数を出し、1 セクタを書いて読み戻して OK と出す（回路の中の 12 ms。実時間の段なら一瞬）。r キーか基板のスイッチでリセット。遅い段（1 µs/秒 より遅い所）は精密版で、切り替えると電源投入からやり直す。",
+    "toggle": [],
+    "keys": {
+      "SW_Push": "r"
+    },
+    "outputs": [
+      "CPU_RESET",
+      "CPU_ALE",
+      "~{CPU_RD}",
+      "~{CPU_WR}"
+    ],
+    "waveMaxNs": 0,
+    "solveMaxNs": 1,
+    "noSkip": true,
+    "prepare": "i8088",
+    "scale": 0,
+    "azimuth": 322
+  }
+}

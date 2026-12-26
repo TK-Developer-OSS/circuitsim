@@ -140,6 +140,18 @@
             inputs: ['2', '3', '4', '5', '6', '7', '8', '9', '11', '1'], outputs: ['19', '18', '17', '16', '15', '14', '13', '12'],
             lut: Uint32Array.of(1),
         },
+        // 74HC74: D フリップフロップ × 2（/CLR と /PRE は非同期）。lut[0] = 3（sim/engine.js の icLatch）。高速版（sim/proc.js）は未対応
+        '74HC74': {
+            label: '74HC74', kind: IC_KIND.LATCH, vcc: '14', gnd: '7', elec: 'cmosHC', stateWords: 2,
+            inputs: ['2', '3', '1', '4', '12', '11', '13', '10'], outputs: ['5', '6', '9', '8'],
+            lut: Uint32Array.of(3),
+        },
+        // 74LS161: 4 ビットの同期カウンター（/CLR は非同期、/LOAD は同期）。lut[0] = 4。高速版は未対応
+        '74LS161': {
+            label: '74LS161', kind: IC_KIND.LATCH, vcc: '16', gnd: '8', elec: 'ttlLS', stateWords: 2,
+            inputs: ['3', '4', '5', '6', '2', '1', '9', '7', '10'], outputs: ['14', '13', '12', '11', '15'],
+            lut: Uint32Array.of(4),
+        },
         // 74HC541: 8 ビットの 3 状態バッファ。入力 bit 0〜7 = A0〜A7、9 = /G1、10 = /G2（両方 Low で出す）。出力 = Y0〜Y7
         '74HC541': {
             label: '74HC541', kind: IC_KIND.LATCH, vcc: '20', gnd: '10', elec: 'cmosHC', stateWords: 2,
@@ -542,6 +554,8 @@
     function parseCap(v) {
         const s = String(v ?? '').replace(/F$|F\b/i, '').replace(/μ|µ/g, 'u').trim();
         const k = { p: 1, n: 1e3, u: 1e6, m: 1e9 };
+        const code = /^(\d\d)([1-6])$/.exec(s);        // 本体の 3 桁の表示。"104" = 10 × 10^4 pF = 0.1 µF（3 桁目が 0 の "100"、"220" は pF のまま）
+        if (code) return code[1] * 10 ** code[2];
         const r = /^(\d+)([pnum])(\d+)/.exec(s);
         if (r) return parseFloat(`${r[1]}.${r[3]}`) * k[r[2]];
         const m = /^([\d.]+)\s*([pnum]?)/i.exec(s);
@@ -762,12 +776,33 @@
         // opt.groundPlane で GND のベタがある基板では、配線の無い GND のパッドも、ベタを表す 0 V の固定ノード 1 個につなぐ
         const plane = opt.groundPlane && (pcb.zones ?? []).some(z => z.net === '/GND');
         let planeNode;
+        // opt.loosePads（ファイルから開いた、手で引いた基板）: 線の端がパッドのちょうど真ん中に無いときも落ちないようにする。
+        // 同じネットで、パッドの範囲の中に端のある配線の点につなぐ。それも無ければ（線を引いていない、ベタでつながる）、パッドだけの接点を作る
+        const looseNode = new Map();
+        let vertexList = null;
+        const nearVertex = (p) => {
+            vertexList ??= [...vertexNode.entries()].map(([kk, n]) => ({ n, x: nodes[n].x, y: nodes[n].y }));
+            const r = Math.max(p.w ?? 0, p.h ?? 0) / 2 + 0.05;
+            let best, bd = r;
+            for (const v of vertexList) {
+                if (nodes[v.n].net !== p.net) continue;
+                const d = Math.hypot(v.x - p.ax, v.y - p.ay);
+                if (d <= bd) { bd = d; best = v.n; }
+            }
+            return best;
+        };
         const padNode = (fp, p) => {
             if (!p) return undefined;
             const k = vertexNode.get(key(p.ax, p.ay));
-            if (k !== undefined || !plane || p.net !== '/GND') return k;
-            if (planeNode === undefined) { planeNode = newNode('/GND', p.ax, p.ay); nodes[planeNode].fixed = 0; nodes[planeNode].name = '/GND@plane'; }
-            return planeNode;
+            if (k !== undefined) return k;
+            if (plane && p.net === '/GND') {
+                if (planeNode === undefined) { planeNode = newNode('/GND', p.ax, p.ay); nodes[planeNode].fixed = 0; nodes[planeNode].name = '/GND@plane'; }
+                return planeNode;
+            }
+            if (!opt.loosePads || !p.net) return undefined;
+            const kk = key(p.ax, p.ay);
+            if (!looseNode.has(kk)) looseNode.set(kk, nearVertex(p) ?? newNode(p.net, p.ax, p.ay));
+            return looseNode.get(kk);
         };
         // opt.supplyR [kΩ] を渡すと、VDD のパッドは固定にせず、電源の内部抵抗 supplyR を通して 5 V の隠れた固定ノードにつなぐ
         // （ベンチ電源・ケーブル・バルクコンデンサの抵抗の代わり）。パスコンの多い基板で、電源投入のときの LC の振動を止める
@@ -1420,7 +1455,107 @@ fn run(@builtin(local_invocation_index) lid: u32) {
         return { dv, dq };
     }
 
-    const api = { TYPE, DEFAULTS, IC_MODELS, IC_KIND, modelOf, aliasNote, OPAMPS, DIODES, diodeOf, parseCap, potParts, Z80_OP, Z80_PROGRAMS, romImage, z80Disasm, lineParams, parseValue, buildCircuit, buildLineCircuit, controlBits, chooseStride,
+    // ---------------------------------------------------------------- 組み込みの置き換えの表（KiCad の基板の部品 → 計算のモデル）
+    // 値の名前の別名（ALIASES、74 の系列）で決まらない部品を、フットプリントと足の名前まで見て決める。ファイルから開いた基板に当てる（ui/boards.js）。
+    // KiCad のアドオンは、この表でも決まらない部品だけを Claude Code に頼む（表は tools/export_catalog.js が catalog.json に書き出す。core.py が同じ決まりで読む）。
+    // 足すときは、match（値とフットプリントの正規表現の文字列。Python でもそのまま読める書き方）と to（モデルの名前、または osc = 発振器を周波数から作る）
+    // 決まりの形: name、value（値の正規表現）、lib（フットプリントの正規表現）、funcs（要る足の名前）、pinNet（{ 足: ネットの正規表現 }）のどれにも合えば当てる。
+    //   to: モデルの名前（値を差し替える）か 'osc'（発振器を周波数と足の名前から作る）
+    //   sim: 計算のときだけ別の部品に置き換える（絵は元のまま）。'drop' = 載せない、'short' = 足 a と b の間を r [Ω] の抵抗に、'cap' = コンデンサとして載せる、
+    //        'reg' = 出力の足と GND の間を、値の電圧の電源にする（出力が基板の電源のネットなら載せない）、'pullup' = 足 pins を r [Ω] で電源の足 vcc へ
+    //        'xtal' = 水晶。論理ゲートの入力と出力の間にあれば、その周波数の発振素子として入力の側を動かす。マイコンに付いたもの、周波数の読めないものは載せない
+    //   why: 画面に出す理由（英語。訳は ui/i18n.js の辞書）
+    const PART_SUBSTITUTES = [
+        { name: 'nmos', value: '^(BSS138|BSS123|BSN20|2N7002|BS170|BS108|2N7000|NX7002|DMN|MMBF170)', funcs: ['G', 'S', 'D'], to: '2N7000',
+          why: 'Small-signal N-channel MOSFET, simulated as a 2N7000' },
+        { name: 'osc', lib: '^Oscillator:|Oscillator_DIP|_Oscillator', value: '^\\d+(\\.\\d+)?\\s*MHZ$', funcs: ['OUT'], to: 'osc',
+          why: 'Oscillator can: square wave at the frequency in its value' },
+        { name: 'cf', value: '^(CF.?CARD|COMPACT.?FLASH)', to: 'CFCARD', why: 'CompactFlash card (True IDE, 40-pin)' },
+        { name: 'pic-reset', value: '^PIC1[026]F', pinNet: { 7: 'RESET' }, to: 'PIC_RESET_50us',
+          why: 'PIC whose pin 7 drives RESET: simulated as a 50 µs power-on reset (its program is not run)' },
+        { name: 'pmos-switch', value: '^(FDN340P|FDN358P|AO3401|SI2301|DMG2305|BSS84|NTR4101P|DMP)', funcs: ['G', 'S', 'D'], sim: 'short', a: 'D', b: 'S', r: 0.1,
+          why: 'P-channel MOSFET power switch, assumed on (0.1 Ω between drain and source)' },
+        { name: 'inductor', lib: '(^|:)(L_|Inductor|Ferrite|FB_)', sim: 'short', a: '1', b: '2', r: 0.5, why: 'Inductor or ferrite bead, simulated as 0.5 Ω' },
+        { name: 'fuse', lib: '(^|:)Fuse', sim: 'short', a: '1', b: '2', r: 0.15, why: 'Fuse, simulated as 0.15 Ω' },
+        { name: 'cap', lib: 'CAP|Capacitor', value: '^\\d+(\\.\\d+)?[PNUµM]F?$', sim: 'cap', why: 'Capacitor (by its value)' },
+        { name: 'reg', value: '^(NCP1117|LM1117|AMS1117|LD1117|TLV1117|LP2985|LP2992|MCP1700|MCP1702|XC6206|LM78|L78|UA78|78L?\\d\\d)', sim: 'reg',
+          why: 'Voltage regulator, simulated as an ideal supply at its output voltage' },
+        { name: 'crystal', lib: '^Crystal:|Crystal_|Resonator', sim: 'xtal',
+          why: 'Crystal: built-in oscillator at the frequency in its value when connected across a logic gate; not simulated next to an MCU (it counts its clock internally)' },
+        { name: 'usb-uart-16u2', value: '^ATMEGA(8|16|32)U2', sim: 'pullup', pins: ['PD3', 'PD4', 'PD5'], vcc: 'VCC', r: 50,
+          why: 'USB-serial bridge: not simulated. Its idle pins (TXD, RX/TX LEDs) are held high; the console connects to the MCU UART directly' },
+        { name: 'usb-uart', value: '^(CH34[01]|FT232R|CP210[24]|PL2303)', sim: 'drop',
+          why: 'USB-serial bridge: not simulated; the console connects to the MCU UART directly' },
+        { name: 'cpld', value: '^(XC95|XC2C|EPM\\d|ATF15|LC4)', sim: 'drop', why: 'Programmable logic (CPLD): no model of its contents' },
+    ];
+    // 部品 1 個に表を当てる。戻り値 = { value?, sim?, why, rule } か null。発振器は、足の名前（OUT、VCC、GND）と周波数から、モデルを作って IC_MODELS に入れる
+    function substitute(fp) {
+        const v = String(fp.value ?? '').toUpperCase().replace(/\s+/g, ''), lib = String(fp.lib ?? '');
+        if (modelOf(fp.value)) return null;                 // 値の名前で決まるものは、そのまま
+        const funcs = new Set(fp.pads.map(p => String(p.func ?? '').toUpperCase().replace(/_\d+$/, '')));
+        for (const r of PART_SUBSTITUTES) {
+            if (r.value && !new RegExp(r.value).test(v)) continue;
+            if (r.lib && !new RegExp(r.lib, 'i').test(lib)) continue;
+            if (r.funcs && !r.funcs.every(f => funcs.has(f))) continue;
+            if (r.pinNet && !Object.entries(r.pinNet).every(([n, re]) => fp.pads.some(p => p.num === n && new RegExp(re, 'i').test(p.net ?? '')))) continue;
+            if (r.sim) return { sim: r, why: r.why, rule: r.name };
+            if (r.to !== 'osc') return { value: r.to, why: r.why, rule: r.name };
+            const mhz = parseFloat(v), pin = (re) => fp.pads.find(p => re.test(String(p.func ?? '')))?.num;
+            const out = pin(/^OUT/i), vcc = pin(/^V(CC|DD)|^\+/i), gnd = pin(/^(GND|VSS)/i);
+            if (!(mhz > 0) || !out || !vcc || !gnd) continue;
+            const key = `OSC_${mhz}MHz_${vcc}_${gnd}_${out}`;
+            IC_MODELS[key] ??= { label: `${mhz} MHz`, kind: IC_KIND.OSC, vcc, gnd, elec: 'cmosHC', elecOver: { tpd: 0 }, stateWords: 2, halfNs: 1000 / mhz / 2,
+                inputs: [], outputs: [out], lut: Uint32Array.of(0) };
+            return { value: key, why: r.why, rule: r.name };
+        }
+        return null;
+    }
+    // 水晶 → 組み込みの発振素子。水晶の片側がゲートの入力、反対側が同じゲートの出力（直接か、抵抗 1 本を通して）につながっているとき、
+    // 入力の側のネットを、値の周波数の方形波で動かす（発振の立ち上がりと、ゲートの中間の電圧での増幅は計算しない）。
+    // 発振素子の電源と GND の足は、相手のゲートの足と同じ場所に置く（配線の遅延ありの回路は、足を場所で引くため）。相手がいなければ載せない
+    function crystalOsc(fp, supply, pcb) {
+        const m = /(\d+(?:\.\d+)?)\s*([kM])(?:Hz)?/i.exec(String(fp.value ?? ''));
+        const mhz = m ? parseFloat(m[1]) * (m[2].toLowerCase() === 'k' ? 1e-3 : 1) : NaN;
+        const ends = fp.pads.filter(p => p.net && p.net !== supply && p.net !== '/GND');
+        if (!(mhz > 0) || !pcb || ends.length !== 2) return [];
+        const joined = (a, b) => a === b || pcb.footprints.some(q => /^R_/.test(libName(q)) && q.pads.some(p => p.net === a) && q.pads.some(p => p.net === b));
+        for (const [a, b] of [ends, [ends[1], ends[0]]]) for (const ic of pcb.footprints) {
+            const M = modelOf(ic.value);
+            if (!M || M.analog || (M.kind ?? IC_KIND.LUT) !== IC_KIND.LUT) continue;
+            const pin = (num) => ic.pads.find(p => p.num === num), vcc = pin(M.vcc), gnd = pin(M.gnd);
+            if (!vcc?.net || !gnd?.net || !M.inputs.some(n => pin(n)?.net === a.net) || !M.outputs.some(n => pin(n)?.net && joined(pin(n).net, b.net))) continue;
+            const key = `XTAL_${mhz}MHz`;
+            IC_MODELS[key] ??= { label: `${mhz} MHz`, kind: IC_KIND.OSC, vcc: 'V', gnd: 'G', elec: 'cmosHC', elecOver: { tpd: 0 }, stateWords: 2, halfNs: 1000 / mhz / 2,
+                inputs: [], outputs: ['1'], lut: Uint32Array.of(0) };
+            return [{ ref: fp.ref, value: key, lib: 'CircuitSim:Crystal_osc', x: fp.x, y: fp.y, rot: fp.rot,
+                      pads: [{ ...a, num: '1', func: '' }, { ...vcc, num: 'V', func: '' }, { ...gnd, num: 'G', func: '' }] }];
+        }
+        return [];
+    }
+    // 計算のときの置き換え（決まりの sim）。戻り値 = 計算に載せる部品の配列（空 = 載せない）。ネットの名前をそろえたあとに呼ぶ（supply = 基板の電源のネット）
+    // pcb = 基板（'xtal' が、水晶の相手のゲートを探すのに使う）
+    function simReplace(fp, r, supply = '/VDD', pcb = null) {
+        const byName = (n) => fp.pads.find(p => p.num === n) ?? fp.pads.find(p => String(p.func ?? '').toUpperCase().replace(/_\d+$/, '') === n.toUpperCase());
+        const res = (ref, ohm, a, b) => (a && b && a.net && b.net ? [{ ref, value: String(ohm), lib: 'CircuitSim:R_subst', x: fp.x, y: fp.y, rot: 0, pads: [{ ...a, num: '1', func: '' }, { ...b, num: '2', func: '' }] }] : []);
+        if (r.sim === 'drop') return [];
+        if (r.sim === 'xtal') return crystalOsc(fp, supply, pcb);
+        if (r.sim === 'short') return res(fp.ref, r.r, byName(r.a), byName(r.b));
+        if (r.sim === 'cap') return [{ ...fp, lib: 'CircuitSim:C_subst' }];
+        if (r.sim === 'pullup') { const vcc = byName(r.vcc); return r.pins.flatMap((n, i) => res(`${fp.ref}~${n}`, r.r, byName(n), vcc)); }
+        if (r.sim === 'reg') {
+            const m = /(\d+(?:\.\d+)?)\s*V?$|-(\d+(?:\.\d+)?)/i.exec(String(fp.value).replace(/_.*$/, ''));
+            const volt = m ? parseFloat(m[1] ?? m[2]) : NaN;
+            const pin = (re) => fp.pads.find(p => re.test(String(p.func ?? '')));
+            const out = pin(/^(VOUT|VO|OUT)$/i), gnd = pin(/^(GND|VSS)$/i);
+            const s78 = /^(LM|L|UA|MC)?78L?(\d\d)/i.exec(String(fp.value)), v = s78 ? parseInt(s78[2], 10) : volt;     // 7805 → 5 V
+            if (!out || !gnd || !(v > 0) || !out.net || out.net === supply) return [];
+            return [{ ref: fp.ref, value: `${v} V`, lib: 'CircuitSim:Instrument', x: fp.x, y: fp.y, rot: 0,
+                      pads: [{ ...out, num: '+', func: '' }, { ...gnd, num: '-', func: '' }], src: { dc: v, amp: 0, freq: 0, r: 0.0005 } }];
+        }
+        return [fp];
+    }
+
+    const api = { TYPE, DEFAULTS, IC_MODELS, IC_KIND, modelOf, PART_SUBSTITUTES, substitute, simReplace, ALIASES_SRC: ALIASES.map(([re, k]) => [re.source, k]), SERIES74_KEYS: Object.keys(SERIES74), aliasNote, OPAMPS, DIODES, diodeOf, parseCap, potParts, Z80_OP, Z80_PROGRAMS, romImage, z80Disasm, lineParams, parseValue, buildCircuit, buildLineCircuit, controlBits, chooseStride,
         runCpu, initGpu, runGpu, createGpuLive, compare, WGSL,
         // Web Worker で同じコードを動かすためのソース（file:// では Worker 用のファイルを読めないので Blob にする）
         source: `(${packetSimFactory.toString()})(self);` };

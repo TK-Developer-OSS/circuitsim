@@ -25,16 +25,20 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 - **Shows wire-wrap boards** (`tools/pcb_wirewrap.py`): for a board without tracks, it draws a wire from pad to pad for each net. `tools/auto_place.py` moves parts left outside the board outline into free space inside it.
 - **Stops and records when something goes wrong**: latching a floating line, two outputs driving the same bus, latching data before it settles (setup time too short), an uncertain RAM write, and so on. The UI shows the circuit time, bus cycle type, address, and a timeline of every line in that cycle (it can be saved as JSON).
 - **CPU and device models**: Z80, 8088 (minimum mode), ATmega328P, ROM, RAM, latches, bus buffers, FT245RL (USB FIFO), SD card (SPI), CF card (True IDE, 8-bit), 74-series and 74LVC1G logic, 2N7000, LEDs, resistors and switches.
+- **KiCad add-on** (`kicad_addon/`, in development, not yet packaged for the Plugin and Content Manager): a button in the PCB editor opens the saved board in CircuitSim. Parts the built-in table cannot identify are mapped by your own locally installed Claude Code (this uses your subscription; the add-on never reads your credentials).
+- **Ask about your board**: when a board is opened from the add-on, a chat panel answers questions about it ("why doesn't this work?", "what is R1 for?"), again through your own Claude Code. It is meant for beginners and refuses anything unrelated to the board. The model gets no tools: it only sees the parts list and the current on-screen voltages. Answers may be wrong.
+- **Oscilloscope**: click an output, pad, via or track to attach a two-channel scope (small boards solved by the precise engine). Signals that switch at 60 Hz or faster on screen are shown as an approximate range such as `approx. 0.0V〜5.0V` instead of flickering.
 - **On-screen console**: a terminal on the FT245RL. It supports typing, pasting, scrollback (mouse wheel, Shift + PageUp / PageDown) and clearing.
 - **Sample boards** (choose with `?board=`)
 
   | `?board=` | Contents |
   |---|---|
-  | `z80` (default) | Z80 + ROM + RAM + LEDs, 8 MHz in real time |
+  | `z80` | Z80 + ROM + RAM + LEDs, 8 MHz in real time |
   | `z80fast` | Same board with a program without delay loops (for slow-motion viewing) |
   | `tizix` | Z80 board that boots tizix |
   | `uno` | Arduino Uno R3 (ATmega328P, 16 MHz), with a serial monitor and a sketch selector |
   | `unoled` | The same Uno with 4 external LEDs on PWM pins, showing a brightness wave |
+  | `od` | Overdrive guitar pedal (4558 op-amp, diode clipping), with an oscilloscope |
   | `alu` | 2-bit ALU (74LVC1G × 32) |
   | `dff74` | D flip-flop (74LS00) |
   | `dff` | D flip-flop (2N7000 × 13) |
@@ -69,6 +73,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 
 ### Analog simplifications
 - **The fast engine does not solve voltages.** It tracks logic and timing margins only; the voltages on screen are drawn afterwards. Each net is a single node (no track delay, reflection or crosstalk), and the supply is fixed at 5 V.
+- **A crystal always oscillates.** If it sits across a logic gate, it is replaced by an ideal oscillator at the frequency in its value. Whether the real circuit would start is not checked.
 - **In the precise engine, IC internals are still logic tables.** The analog parts are the IC pins (output resistance, thresholds, propagation delay) and the resistors, transistors and LEDs.
 - **IC electrical parameters are representative values per logic family** (74LS, 74HC, …), not datasheet values for each part number.
 - **Accuracy has not yet been measured against real hardware.** The author's rough estimate: logic and function above 90 % in both engines; timing margins 50–60 % (fast) and 60–70 % (precise); power and noise effects are almost not reproduced. Wiring mistakes, decoding mistakes, bus contention and floating lines are caught; malfunctions caused by power or noise are not.
@@ -80,7 +85,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 - On the Uno board, the USB-side microcontroller (ATmega16U2), the DC jack regulator and the crystal are not simulated (the board is fixed to "powered from USB"; the serial monitor is wired straight to the ATmega328P's UART). The watchdog, analog comparator, input capture and bootloader are missing, and SPI / I2C have no devices attached. In the fast engine, PWM pins show their averaged voltage. ATmega328P instructions were checked against an independently written calculation (`tools/check_avr.js`), not against a real chip.
 
 ### Environment
-- Requires Chrome with WebGPU. three.js is loaded from a CDN (unpkg.com), so an internet connection is needed.
+- Requires Chrome or Edge with WebGPU. three.js is bundled, so no internet connection is needed (except for the Claude Code features).
 - Development and measurements were done on an NVIDIA RTX 3060 Ti. Other GPUs have not been tested.
 - Shaders are built per circuit, so the first time a circuit is opened takes about 5–15 seconds (Chrome caches them in its profile, so later loads are fast).
 - A single GPU dispatch that runs for several seconds can make the driver reset. The engines limit the length of each dispatch; take care when adding your own computation.
@@ -92,7 +97,7 @@ Computation runs on WebGPU; the board is shown in 3D with three.js (WebGL). The 
 ## Running
 
 - Open `index.html` in Chrome. On Windows, `start.bat` opens it in a dedicated Chrome window.
-- Choose a board with a URL such as `index.html?board=tizix`, or from the panel in the UI.
+- Open a `.kicad_pcb` or a sample from the file menu, or choose a sample with a URL such as `index.html?board=tizix`.
 
 ## Adding circuits
 
@@ -115,6 +120,7 @@ The other checks are described at the top of each `tools/check_*.js`.
 
 ## Bundled third-party files
 
+- `vendor/three-0.160.0/`: three.js (MIT License).
 - `vendor/tailwindcss-browser-4.3.5.js`: Tailwind CSS (MIT License, `vendor/tailwindcss-LICENSE`).
 - `z80_tizix.data.js`: the tizix kernel ROM and SD card image ([tizix](https://tk-developer-oss.github.io/tizix/) is MIT License, Copyright (c) 2026 TK-Developer-OSS).
 

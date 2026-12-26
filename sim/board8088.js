@@ -107,6 +107,8 @@
             // PIC の代わりの部品が、その回路ごと引き受ける（INTR を直接出し、/INTA を直接見る）。opt.timer === false のときはタイマなし（INTR = Low）
             else if (fp.ref === 'R2' && fp.pads.some(p => p.net === 'CPU_INTR') && (opt.timer === false || opt.reset === false)) { subst.push('R2: INTR を GND 側へ（タイマなし。割り込みは入らない）'); for (const p of fp.pads) if (p.net !== 'CPU_INTR') p.net = gnd; }
             else if (fp.value === 'BSS138') { to('2N7000', '2N7000 のモデルで代える'); fp.lib = 'Package_TO_SOT_THT:TO-92_Inline'; }
+            // U2（74LS161、X1 の 2 分周）と U19（74HC74、タイマ割り込み）は、モデルがあっても載せない。X1 が CPU_CLK を直接出し、タイマは U13 の代わりの部品が引き受ける
+            if (fp.ref === 'U2' || fp.ref === 'U19') { dropped.push(`${fp.ref} ${fp.value}`); continue; }
             const lib = fp.lib.split(':')[1] ?? fp.lib;
             if (global.PacketSim.modelOf(fp.value) || /^(R_|LED_|SW_|TO-92)/.test(lib)) fps.push(fp); else dropped.push(`${fp.ref} ${fp.value}`);
         }

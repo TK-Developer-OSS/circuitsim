@@ -1,0 +1,74 @@
+{
+  "circuitsim": 1,
+  "key": "od",
+  "order": 6,
+  "board": "od_4558.kicad_pcb",
+  "web": "od_4558.kicad_pcb.js",
+  "settings": {
+    "title": "オーバードライブ（4558、9 V）",
+    "sub": "TA75558P（4558）+ ダイオードの非対称クリップ · od_4558.kicad_pcb",
+    "note": "DC ジャックに 9 V の電源、入力のジャックに正弦波の発生器（440 Hz、0.1 V）を当ててある。オペアンプの増幅段の帰還のダイオード（片側 1 本、反対側 2 本）で、上下の形の違う歪みになる。電源を入れてから、基準の 4.5 V（10 kΩ と 10 µF）が落ち着くまで回路の中で約 0.2 秒かかる。",
+    "toggle": [],
+    "keys": {},
+    "outputs": [
+      "IN",
+      "OD",
+      "OUT"
+    ],
+    "waveMaxNs": 0,
+    "tickNs": 2000,
+    "solveMaxNs": 2000,
+    "noSkip": true,
+    "K": 32,
+    "maxStep": 0.5,
+    "prepare": "analog",
+    "scale": -2,
+    "pots": {
+      "RV1": 0.6,
+      "RV2": 0.7
+    },
+    "potLabels": {
+      "RV1": "DRIVE",
+      "RV2": "LEVEL"
+    },
+    "scope": {
+      "ch": [
+        "IN",
+        "OUT"
+      ],
+      "vdiv": [
+        0.05,
+        0.5
+      ],
+      "ac": [
+        true,
+        true
+      ],
+      "tdiv": 1000000
+    },
+    "instruments": [
+      {
+        "ref": "PSU",
+        "kind": "dc",
+        "at": "J1",
+        "plus": "2",
+        "minus": "1",
+        "dc": 9,
+        "r": 0.01,
+        "label": "直流電源 9 V"
+      },
+      {
+        "ref": "SG",
+        "kind": "sine",
+        "at": "J2",
+        "plus": "T",
+        "minus": "S",
+        "dc": 0,
+        "amp": 0.1,
+        "freq": 440,
+        "r": 1,
+        "label": "発生器 440 Hz 0.1 V"
+      }
+    ]
+  }
+}

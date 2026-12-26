@@ -1,7 +1,7 @@
 // Author: TK-Developer-OSS <tk.oss.developer@gmail.com>
 // 画面（index.html）の D フリップフロップの基板を、ボタン操作で確かめる式。
 //   node tools/run_bench.mjs --file=tools/check_dff.js --page=index.html?board=dff74 --wait=4000
-//   （?board= は index.html の BOARDS のキー。D と CLK のスイッチがある基板なら使える）
+//   （?board= は boards/samples.js のサンプルのキー。D と CLK のスイッチがある基板なら使える）
 // 手順: D を 1 にして CLK を押す → Q が High。D を 0 にして CLK を押す → Q が Low。これを 2 回。
 // 結果: { ok, board, mode, start, steps: [{ d, q, qn, ok }], rate, error }。ok が false なら失敗
 (async () => {

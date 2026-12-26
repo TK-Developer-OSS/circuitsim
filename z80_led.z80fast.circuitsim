@@ -1,0 +1,32 @@
+{
+  "circuitsim": 1,
+  "key": "z80fast",
+  "order": 2,
+  "board": "z80_led.kicad_pcb",
+  "web": "z80_led.kicad_pcb.js",
+  "settings": {
+    "title": "Z80 マイコン（8 MHz、ゆっくり見る用）",
+    "sub": "Z80 + ROM + RAM + 74HC00 / 32 / 573 · z80_led.kicad_pcb",
+    "note": "同じ基板で、待ちループの無いプログラム（LED 1 個ぶんが回路内の 6.4 µs）。スケールを遅くして、バスの動きを見る用。RESET を押すと最初からやり直す。キーボード: R = RESET",
+    "toggle": [],
+    "keys": {
+      "RESET": "r"
+    },
+    "outputs": [
+      "Q7",
+      "Q6",
+      "Q5",
+      "Q4",
+      "Q3",
+      "Q2",
+      "Q1",
+      "Q0"
+    ],
+    "waveMaxNs": 0.1,
+    "groundPlane": true,
+    "supplyR": 0.001,
+    "solveMaxNs": 5,
+    "noSkip": true,
+    "rom": "ledWave"
+  }
+}

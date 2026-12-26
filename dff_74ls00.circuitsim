@@ -1,0 +1,21 @@
+{
+  "circuitsim": 1,
+  "key": "dff74",
+  "order": 10,
+  "board": "dff_74ls00.kicad_pcb",
+  "web": "dff_74ls00.kicad_pcb.js",
+  "settings": {
+    "title": "D フリップフロップ（74LS00）",
+    "sub": "74LS00 × 3 · dff_74ls00.kicad_pcb",
+    "note": "CLK を押した瞬間に D を取り込む（マスター・スレーブ）。キーボード: D キー = D、C キー = CLK（押している間だけ入る。同時押しできる）。マウス: D はクリックで 0 / 1 を切り替え",
+    "toggle": [
+      "D"
+    ],
+    "keys": {
+      "D": "d",
+      "CLK": "c"
+    },
+    "waveMaxNs": 0.1,
+    "groundPlane": true
+  }
+}

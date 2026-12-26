@@ -1,0 +1,20 @@
+{
+  "circuitsim": 1,
+  "key": "sr",
+  "order": 12,
+  "board": "ff_2n7000.kicad_pcb",
+  "web": "ff_2n7000.kicad_pcb.js",
+  "settings": {
+    "title": "SR フリップフロップ",
+    "sub": "2N7000 × 2 · ff_2n7000.kicad_pcb",
+    "note": "押している間だけ入る。キーボード: S キー = SET、R キー = RESET。マウス: Shift + クリックで押したままにする",
+    "vthMismatch": {
+      "Q2": 0.05
+    },
+    "toggle": [],
+    "keys": {
+      "SET": "s",
+      "RESET": "r"
+    }
+  }
+}

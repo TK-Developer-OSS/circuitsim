@@ -1,0 +1,22 @@
+{
+  "circuitsim": 1,
+  "key": "dff",
+  "order": 11,
+  "board": "dff_2n7000.kicad_pcb",
+  "web": "dff_2n7000.kicad_pcb.js",
+  "settings": {
+    "title": "D フリップフロップ（2N7000）",
+    "sub": "2N7000 × 13 · dff_2n7000.kicad_pcb",
+    "note": "CLK を押した瞬間に D を取り込む。キーボード: D キー = D、C キー = CLK（押している間だけ入る。同時押しできる）。マウス: D はクリックで 0 / 1 を切り替え",
+    "vthMismatch": {
+      "Q13": 0.05
+    },
+    "toggle": [
+      "D"
+    ],
+    "keys": {
+      "D": "d",
+      "CLK": "c"
+    }
+  }
+}
